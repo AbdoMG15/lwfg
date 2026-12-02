@@ -8,7 +8,7 @@ cmake-build-*/
 *.obj
 *.so
 *.a
-lfg
+/lfg
 
 # Editor / IDE files
 compile_commands.json
