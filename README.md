@@ -1,10 +1,9 @@
 # <img src="assets/lfg-linux.png" width="38" align="top" /> LWFG (Linux Windowed Frame Generation)
 
-**LWFG** is an **unofficial**, independent Linux windowed frame generation overlay powered by **Lossless Scaling Frame Generation (LSFG 3.1)** over PipeWire, `xdg-desktop-portal`, and Vulkan.
-
+**LWFG** is an **unofficial**, independent Linux windowed frame generation overlay powered by **Lossless Scaling Frame Generation (LSFG 3.1)** and **lsfg-vk** by **PancakeTAS**.
 > [!WARNING]
 > - This is an **unofficial** third-party project and is **not** affiliated with, endorsed by, or supported by the creator of Lossless Scaling.
-> - You **must purchase and install [Lossless Scaling on Steam](https://store.steampowered.com/app/993090/Lossless_Scaling/)** first. **LWFG** does **not** include or redistribute any proprietary shader files.
+> - You **must purchase and install [Lossless Scaling on Steam](https://store.steampowered.com/app/993090/Lossless_Scaling/)** first. **LWFG** does **not** include or redistribute any proprietary files.
 > - If LWFG does not automatically detect `Lossless.dll` from your Steam library on startup, open the **Settings** tab inside the app and **locate `Lossless.dll` (or its folder) manually** — frame generation will not work until `Lossless.dll` is loaded.
 
 ## Installation
@@ -62,13 +61,16 @@ sudo cmake --install build
 
 ## How It Works
 1. **Captures your window or screen:** Uses `xdg-desktop-portal` and PipeWire to grab each new frame on the GPU.
-2. **Generates intermediate frames:** Runs Lossless Scaling's optical-flow shaders across the previous and current real frames to estimate motion and synthesize new frames in between.
+2. **Generates intermediate frames:** LWFG uses [lsfg-vk](https://lsfg-vk.dev/) by **PancakeTAS** to apply Lossless Scaling's frame generation.
 3. **Displays over your app:** Presents the real and generated frames on the screen.
 
 
 ## Credits
 
 - **[Lossless Scaling](https://store.steampowered.com/app/993090/Lossless_Scaling/)** — Official LSFG 3.1 compute shaders loaded at runtime from the user's legally purchased Steam installation.
+- **[lsfg-vk](https://lsfg-vk.dev/)** by **PancakeTAS** — for the GPL-3.0 `lsfg-vk-backend` LSFG 3.1 Vulkan compute execution backend.
 
----
-To report bugs or suggestions please email: abdomg.contact@gmail.com
+## Important Notes
+- This project is **vibecoded**.
+- I only got to test it on two laptops having CachyOS installed on them.
+- For reporting bugs or suggestions contact: abdomg.contact@gmail.com
