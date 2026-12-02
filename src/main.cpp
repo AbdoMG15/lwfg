@@ -1,5 +1,6 @@
 #include "lfg/frame_generator.hpp"
 #include "lfg/options.hpp"
+#include "lfg/utils/path_utils.hpp"
 
 #include <csignal>
 #include <cstdio>
@@ -10,10 +11,12 @@
 #include <sys/file.h>
 #include <unistd.h>
 
+#ifndef LFG_VERSION_STRING
+#define LFG_VERSION_STRING "0.2.0"
+#endif
+
 namespace {
 
-constexpr const char* kPidFile = "/tmp/lfg-linux.pid";
-constexpr const char* kLockFile = "/tmp/lfg-linux.lock";
 int g_lockFd = -1;
 lfg::FrameGenerator* g_generator = nullptr;
 
@@ -38,7 +41,7 @@ void handleContSignal(int) {
 }
 
 pid_t readRunningPid() {
-    std::ifstream in(kPidFile);
+    std::ifstream in(lfg::utils::pidFilePath());
     pid_t pid = 0;
     if (in >> pid && pid > 0 && pid != ::getpid()) {
         if (::kill(pid, 0) == 0) return pid;
@@ -47,7 +50,8 @@ pid_t readRunningPid() {
 }
 
 bool acquireSingleInstanceLock() {
-    g_lockFd = ::open(kLockFile, O_CREAT | O_RDWR, 0666);
+    auto lockPath = lfg::utils::lockFilePath();
+    g_lockFd = ::open(lockPath.c_str(), O_CREAT | O_RDWR, 0600);
     if (g_lockFd < 0) return true;
     if (::flock(g_lockFd, LOCK_EX | LOCK_NB) != 0) {
         ::close(g_lockFd);
@@ -58,12 +62,13 @@ bool acquireSingleInstanceLock() {
 }
 
 void writePidFile() {
-    std::ofstream out(kPidFile, std::ios::trunc);
+    std::ofstream out(lfg::utils::pidFilePath(), std::ios::trunc);
     out << ::getpid() << "\n";
 }
 
 void removePidFile() {
-    ::unlink(kPidFile);
+    std::error_code ec;
+    std::filesystem::remove(lfg::utils::pidFilePath(), ec);
     if (g_lockFd >= 0) {
         ::flock(g_lockFd, LOCK_UN);
         ::close(g_lockFd);
@@ -200,7 +205,9 @@ int main(int argc, char** argv) {
     }
 
     writePidFile();
-    std::fprintf(stderr, "[lwfg] LWFG (Linux Windowed Frame Generation) — version 0.1.6 (Lossless Scaling LSFG 3.1 Steam Engine)\n");
+    std::fprintf(stderr,
+                 "[lwfg] LWFG (Linux Windowed Frame Generation) — version %s (Lossless Scaling LSFG 3.1 Steam Engine)\n",
+                 LFG_VERSION_STRING);
     if (hadSavedSettings) {
         std::fprintf(stderr, "[lfg] loaded saved settings from %s\n", lfg::settingsFilePath().string().c_str());
     }

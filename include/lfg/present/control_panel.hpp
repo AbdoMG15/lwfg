@@ -1,9 +1,13 @@
 #pragma once
 
-#include <gio/gio.h>
+#include "lfg/present/global_shortcuts.hpp"
+#include "lfg/present/system_tray.hpp"
+
 #include <xcb/xcb.h>
 
+#include <chrono>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -15,6 +19,9 @@ enum class ControlAction {
     Stop,
     Toggle,
     CycleMode,
+    SetModeFixed,
+    MultiplierDown,
+    MultiplierUp,
     SetMode2X,
     SetMode3X,
     SetMode4X,
@@ -31,6 +38,8 @@ enum class ControlAction {
     CycleDisplay,
     ToggleFps,
     ToggleVsync,
+    ToggleMinimizeToTray,
+    ToggleOpenAtStartup,
     RebindHotkey,
     SwitchTabMain,
     SwitchTabSettings,
@@ -50,10 +59,12 @@ public:
     ControlPanel(int initialDisplay, int initialMultiplier, bool initialAdaptive, int initialTargetFps,
                  bool initialShowFps, const std::string& initialHotkey = "",
                  const std::string& initialGpuLabel = "[0] AUTO",
-                 int initialWidth = 460, int initialHeight = 520,
+                 int initialWidth = 0, int initialHeight = 0,
                  int initialFlowScale = 100, bool initialPerformanceMode = false,
                  const std::string& initialDllPath = "",
-                 bool initialVsync = false);
+                 bool initialVsync = false,
+                 bool initialMinimizeToTray = true,
+                 bool initialOpenAtStartup = false);
     ~ControlPanel();
 
     ControlPanel(const ControlPanel&) = delete;
@@ -83,24 +94,48 @@ public:
     void setShowFps(bool show);
     void setVsync(bool enabled);
     bool vsync() const { return vsync_; }
+    void setMinimizeToTray(bool enabled);
+    bool minimizeToTray() const { return minimizeToTray_; }
+    void setOpenAtStartup(bool enabled);
+    bool openAtStartup() const { return openAtStartup_; }
     void draw();
 
     const std::string& hotkeyLabel() const { return hotkeyLabel_; }
     int windowWidth() const { return static_cast<int>(winW_); }
     int windowHeight() const { return static_cast<int>(winH_); }
+    int minWindowWidth() const { return static_cast<int>(minWinW_); }
+    int minWindowHeight() const { return static_cast<int>(minWinH_); }
+    int uiScale() const { return uiScale_; }
     bool consumeConfigChanged() {
         bool changed = configChanged_;
         configChanged_ = false;
         return changed;
     }
 
-    // D-Bus callbacks for StatusNotifierItem & dbusmenu
-    void onSniMethodCall(const char* method, GVariant* parameters, GDBusMethodInvocation* invocation);
-    GVariant* onSniGetProperty(const char* property);
-    void onMenuMethodCall(const char* method, GVariant* parameters, GDBusMethodInvocation* invocation);
-    GVariant* onMenuGetProperty(const char* property);
-
 private:
+    enum class ButtonStyle : uint8_t {
+        Standard,
+        ToggleSwitch,
+        SpinButton,
+        SpinValue,
+        Tab,
+        Primary,
+        PathBox,
+        FlowSlider,
+    };
+
+    struct SectionCard {
+        int16_t x, y;
+        uint16_t w, h;
+        std::string title;
+    };
+
+    struct RowLabel {
+        int16_t x, y;
+        uint16_t w, h;
+        std::string text;
+    };
+
     struct Button {
         int16_t x, y;
         uint16_t w, h;
@@ -110,18 +145,13 @@ private:
         ControlAction action;
         bool activeHighlight = false;
         std::string tooltip;
+        ButtonStyle style = ButtonStyle::Standard;
     };
 
-    void initSystemTray();
-    void teardownSystemTray();
-    void registerWithTrayWatcher();
-    void emitTraySignals();
-    GVariant* buildMenuLayoutVariant() const;
+    void syncTrayState(bool emitSignals);
 
     void setupGlobalHotkeys(xcb_window_t root);
     void applyHotkeyString(const std::string& spec);
-    void loadHotkeyConfig();
-    void saveHotkeyConfig() const;
 
     xcb_keycode_t findKeycode(uint32_t keysym, xcb_keycode_t fallbackEvdev);
     uint32_t keycodeToKeysym(xcb_keycode_t kc) const;
@@ -129,6 +159,8 @@ private:
     static std::string keysymToName(uint32_t sym);
     static uint32_t nameToKeysym(const std::string& name);
 
+    void initScreenMetrics(int requestedWidth, int requestedHeight,
+                           int16_t& outWinX, int16_t& outWinY);
     void recreateBackbuffer();
     void fillRect(int16_t x, int16_t y, uint16_t w, uint16_t h, uint32_t rgb);
     void drawRectBorder(int16_t x, int16_t y, uint16_t w, uint16_t h, uint32_t rgb);
@@ -151,26 +183,23 @@ private:
     xcb_atom_t netWmStateSkipPagerAtom_ = XCB_ATOM_NONE;
     xcb_atom_t netActiveWindowAtom_ = XCB_ATOM_NONE;
     bool windowVisible_ = true;
-    uint16_t winW_ = 460;
-    uint16_t winH_ = 520;
+    uint16_t winW_ = 1036;
+    uint16_t winH_ = 583;
+    uint16_t minWinW_ = 966;
+    uint16_t minWinH_ = 538;
+    int uiScale_ = 2;
     uint16_t backbufW_ = 0;
     uint16_t backbufH_ = 0;
     int hoverIndex_ = -1;
     bool configChanged_ = false;
     bool draggingFlowSlider_ = false;
+    bool flowSliderDirty_ = false;
     bool settingsTab_ = false;
     bool editingDllPath_ = false;
 
-    // System Tray (StatusNotifierItem + dbusmenu over GDBus)
-    GDBusConnection* dbusConn_ = nullptr;
-    GDBusNodeInfo* sniNodeInfo_ = nullptr;
-    GDBusNodeInfo* menuNodeInfo_ = nullptr;
-    guint sniRegId_ = 0;
-    guint menuRegId_ = 0;
-    guint watcherSubId_ = 0;
-    std::string sniBusName_;
-    uint32_t menuRevision_ = 1;
-    ControlAction pendingTrayAction_ = ControlAction::None;
+    std::unique_ptr<SystemTray> tray_;
+    std::unique_ptr<GlobalShortcutsPortal> globalShortcuts_;
+    std::chrono::steady_clock::time_point lastToggleActivation_{};
 
     xcb_keycode_t toggleKeycode_ = 75;              // default F9
     uint16_t toggleMods_ = XCB_MOD_MASK_1;          // default Alt (Mod1)
@@ -198,15 +227,18 @@ private:
     int16_t flowSliderY_ = 0;
     uint16_t flowSliderW_ = 0;
     uint16_t flowSliderH_ = 0;
+    int16_t spinRowY_ = 0;
+    uint16_t spinRowH_ = 0;
     std::string gpuLabel_ = "[0] AUTO";
     std::string statusNotice_;
     bool showFps_ = true;
     bool vsync_ = false;
+    bool minimizeToTray_ = true;
+    bool openAtStartup_ = false;
 
+    std::vector<SectionCard> cards_;
+    std::vector<RowLabel> rowLabels_;
     std::vector<Button> buttons_;
-
-    static constexpr uint16_t kMinWinW = 340;
-    static constexpr uint16_t kMinWinH = 380;
 };
 
 }  // namespace lfg::present

@@ -6,6 +6,7 @@
 #include "vulkan.hpp"
 
 #include <optional>
+#include <vector>
 
 #include <vulkan/vulkan_core.h>
 
@@ -24,9 +25,10 @@ namespace vk {
         Image(const vk::Vulkan& vk,
             VkExtent2D extent,
             VkFormat format = VK_FORMAT_R8G8B8A8_UNORM,
-            VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
             std::optional<int> importFd = std::nullopt,
-            std::optional<int*> exportFd = std::nullopt);
+            std::optional<int*> exportFd = std::nullopt,
+            const std::vector<uint32_t>& queueFamilies = {});
 
         /// wrap an existing externally managed VkImage and VkImageView (non-owning)
         Image(VkImage existingImage, VkImageView existingView, VkExtent2D extent);

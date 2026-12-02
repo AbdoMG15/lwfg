@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(lfg-linux VERSION 0.1.6 LANGUAGES CXX)
+project(lfg-linux VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -17,6 +17,45 @@ pkg_check_modules(LIBPORTAL REQUIRED IMPORTED_TARGET libportal)
 pkg_check_modules(GLIB      REQUIRED IMPORTED_TARGET glib-2.0 gio-2.0 gio-unix-2.0 gobject-2.0)
 pkg_check_modules(XCB       REQUIRED IMPORTED_TARGET xcb xcb-shape xcb-randr)
 pkg_check_modules(DRM       REQUIRED IMPORTED_TARGET libdrm)
+pkg_check_modules(WAYLAND   REQUIRED IMPORTED_TARGET wayland-client)
+find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
+
+set(WAYLAND_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/wayland-gen")
+file(MAKE_DIRECTORY "${WAYLAND_GEN_DIR}")
+
+set(LFG_WAYLAND_PROTOCOLS
+    xdg-shell
+    viewporter
+    xdg-output-unstable-v1
+    tearing-control-v1
+    wlr-layer-shell-unstable-v1
+)
+
+set(LFG_WAYLAND_SRCS "")
+set(LFG_WAYLAND_HDRS "")
+foreach(proto ${LFG_WAYLAND_PROTOCOLS})
+    set(xml_file "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/wayland-protocols/${proto}.xml")
+    set(hdr_file "${WAYLAND_GEN_DIR}/${proto}-client-protocol.h")
+    set(src_file "${WAYLAND_GEN_DIR}/${proto}-protocol.c")
+    add_custom_command(
+        OUTPUT "${hdr_file}"
+        COMMAND "${WAYLAND_SCANNER}" client-header "${xml_file}" "${hdr_file}"
+        DEPENDS "${xml_file}"
+        COMMENT "Generating ${proto}-client-protocol.h"
+    )
+    add_custom_command(
+        OUTPUT "${src_file}"
+        COMMAND "${WAYLAND_SCANNER}" private-code "${xml_file}" "${src_file}"
+        DEPENDS "${xml_file}"
+        COMMENT "Generating ${proto}-protocol.c"
+    )
+    list(APPEND LFG_WAYLAND_HDRS "${hdr_file}")
+    list(APPEND LFG_WAYLAND_SRCS "${src_file}")
+endforeach()
+
+add_library(lfg_wayland_protocols STATIC ${LFG_WAYLAND_SRCS} ${LFG_WAYLAND_HDRS})
+target_include_directories(lfg_wayland_protocols PUBLIC "${WAYLAND_GEN_DIR}")
+target_link_libraries(lfg_wayland_protocols PUBLIC PkgConfig::WAYLAND)
 
 add_library(lsfg_vk_backend STATIC
     thirdparty/lsfg-vk/common/src/helpers/errors.cpp
@@ -74,20 +113,33 @@ set(LFG_SOURCES
     src/compute/lsfg_pipeline.cpp
     src/present/overlay_window.cpp
     src/present/control_panel.cpp
+    src/present/bitmap_font.cpp
+    src/present/system_tray.cpp
+    src/present/global_shortcuts.cpp
+    src/present/window_tracker.cpp
 )
 
 add_executable(lfg ${LFG_SOURCES})
 
 target_include_directories(lfg PRIVATE include)
 
+target_compile_definitions(lfg PRIVATE
+    LFG_VERSION_STRING="${PROJECT_VERSION}"
+    LFG_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
+    LFG_VERSION_MINOR=${PROJECT_VERSION_MINOR}
+    LFG_VERSION_PATCH=${PROJECT_VERSION_PATCH}
+)
+
 target_link_libraries(lfg PRIVATE
     Vulkan::Vulkan
     lsfg_vk_backend
+    lfg_wayland_protocols
     PkgConfig::PIPEWIRE
     PkgConfig::LIBPORTAL
     PkgConfig::GLIB
     PkgConfig::XCB
     PkgConfig::DRM
+    PkgConfig::WAYLAND
 )
 
 target_compile_options(lfg PRIVATE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)

@@ -50,7 +50,7 @@ private:
     bool waitUntilTime(std::chrono::steady_clock::time_point targetTime,
                        bool allowCaptureDrain = false, bool allowPrefetch = false,
                        int currentSlot = -1, uint64_t nextFidx = 0);
-    bool pollAndClassifyPendingCapture();
+    bool pollAndClassifyPendingCapture(int directTargetSlot = -1);
     bool promotePendingToPrefetch(int currentSlot, uint64_t nextFidx);
     void copyPendingIntoSlot(FrameSlot& dstSlot);
     void clearPendingUniqueFrame();
@@ -78,7 +78,8 @@ private:
                     std::chrono::steady_clock::time_point arrivalTime,
                     double framePeriodMs,
                     double producerJitterMs,
-                    bool prepassAlreadySubmitted = false);
+                    bool prepassAlreadySubmitted = false,
+                    uint64_t prepassTimelineVal = 0);
 
     Options options_;
     bool targetFpsAutoInit_ = false;
@@ -117,7 +118,7 @@ private:
     VkBuffer thumbBuffer_ = VK_NULL_HANDLE;
     VkDeviceMemory thumbBufferMemory_ = VK_NULL_HANDLE;
     uint8_t* thumbMapped_ = nullptr;
-    std::array<uint8_t, kThumbW * kThumbH * 4u> lastUniqueThumb_{};
+    std::array<uint8_t, kThumbBytes> lastUniqueThumb_{};
     bool hasLastUniqueThumb_ = false;
     bool dedupEnabled_ = true;
 
@@ -151,9 +152,12 @@ private:
     int lastPresentedOutputSlot_ = -1;
     uint64_t resourceEpoch_ = 0;
     std::chrono::steady_clock::time_point lastUiPollTime_{};
+    std::chrono::steady_clock::time_point lastWindowTrackTime_{};
 
     // Overlapped next-frame drain, prefetch & prepass state.
     bool pendingUniqueValid_ = false;
+    bool pendingInTargetSlot_ = false;
+    int pendingTargetSlot_ = -1;
     uint32_t pendingUniqueCount_ = 0;
     double pendingUniquePeriodMs_ = 16.6667;
     double pendingUniqueJitterMs_ = 0.0;
@@ -163,6 +167,7 @@ private:
     bool prefetchedValid_ = false;
     int prefetchedSlot_ = -1;
     uint64_t prefetchedFidx_ = 0;
+    uint64_t prefetchedTimelineVal_ = 0;
     double prefetchedPeriodMs_ = 16.6667;
     double prefetchedJitterMs_ = 0.0;
     std::chrono::steady_clock::time_point prefetchedArrival_{};

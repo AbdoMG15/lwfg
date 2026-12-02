@@ -74,6 +74,14 @@ public:
     bool pollOneShotAsyncComplete() const;
     bool isOneShotAsyncPending() const { return oneShotInUse_; }
 
+    VkCommandBuffer beginComputeCommands() const;
+    uint64_t submitComputeAsync(VkCommandBuffer cmd, uint64_t waitTimelineVal = 0) const;
+    VkSemaphore computeTimelineSemaphore() const { return computeTimelineSem_; }
+    bool isTimelineComplete(uint64_t value) const;
+    void waitComputeAsync() const;
+    bool pollComputeAsyncComplete() const;
+    bool isComputeAsyncPending() const { return computeInUse_; }
+
 private:
     void createInstance(const std::vector<const char*>& surfaceExtensions, bool enableValidation);
     void pickPhysicalDeviceAndQueues(GpuPreference preference, int explicitGpuIndex);
@@ -98,6 +106,12 @@ private:
     mutable VkCommandBuffer oneShotCmd_ = VK_NULL_HANDLE;
     mutable VkFence oneShotFence_ = VK_NULL_HANDLE;
     mutable bool oneShotInUse_ = false;
+
+    mutable VkCommandBuffer computeCmd_ = VK_NULL_HANDLE;
+    mutable VkFence computeFence_ = VK_NULL_HANDLE;
+    mutable VkSemaphore computeTimelineSem_ = VK_NULL_HANDLE;
+    mutable uint64_t computeTimelineValue_ = 0;
+    mutable bool computeInUse_ = false;
 
     DeviceExtensionFunctions ext_;
     bool fp16Supported_ = false;

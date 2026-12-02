@@ -165,9 +165,11 @@ VulkanContext::~VulkanContext() {
     if (device_ != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(device_);
         if (oneShotFence_) vkDestroyFence(device_, oneShotFence_, nullptr);
-        if (graphicsCommandPool_) vkDestroyCommandPool(device_, graphicsCommandPool_, nullptr);
+        if (computeFence_) vkDestroyFence(device_, computeFence_, nullptr);
+        if (computeTimelineSem_) vkDestroySemaphore(device_, computeTimelineSem_, nullptr);
         if (computeCommandPool_ && computeCommandPool_ != graphicsCommandPool_)
             vkDestroyCommandPool(device_, computeCommandPool_, nullptr);
+        if (graphicsCommandPool_) vkDestroyCommandPool(device_, graphicsCommandPool_, nullptr);
         vkDestroyDevice(device_, nullptr);
     }
     if (debugMessenger_ != VK_NULL_HANDLE) {
@@ -181,13 +183,46 @@ VulkanContext::~VulkanContext() {
 void VulkanContext::createInstance(const std::vector<const char*>& surfaceExtensions, bool enableValidation) {
     VkApplicationInfo appInfo{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     appInfo.pApplicationName = "lfg-linux";
-    appInfo.applicationVersion = VK_MAKE_VERSION(0, 1, 6);
+#ifdef LFG_VERSION_MAJOR
+    appInfo.applicationVersion = VK_MAKE_VERSION(LFG_VERSION_MAJOR, LFG_VERSION_MINOR, LFG_VERSION_PATCH);
+#else
+    appInfo.applicationVersion = VK_MAKE_VERSION(0, 2, 0);
+#endif
     appInfo.pEngineName = "lfg-linux";
     appInfo.apiVersion = VK_API_VERSION_1_3;
 
-    std::vector<const char*> instanceExtensions = surfaceExtensions;
-    instanceExtensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
-    if (enableValidation) instanceExtensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+    std::vector<VkExtensionProperties> available;
+    uint32_t availExtCount = 0;
+    if (vkEnumerateInstanceExtensionProperties(nullptr, &availExtCount, nullptr) == VK_SUCCESS && availExtCount > 0) {
+        available.resize(availExtCount);
+        if (vkEnumerateInstanceExtensionProperties(nullptr, &availExtCount, available.data()) != VK_SUCCESS) {
+            available.clear();
+        }
+    }
+    auto hasExt = [&](const char* name) {
+        if (available.empty()) return true;
+        for (const auto& ext : available) {
+            if (std::strcmp(ext.extensionName, name) == 0) return true;
+        }
+        return false;
+    };
+
+    std::vector<const char*> instanceExtensions;
+    auto pushUniqueIfAvail = [&](const char* name) {
+        if (!name || !hasExt(name)) return;
+        for (const char* ext : instanceExtensions) {
+            if (std::strcmp(ext, name) == 0) return;
+        }
+        instanceExtensions.push_back(name);
+    };
+
+    pushUniqueIfAvail(VK_KHR_SURFACE_EXTENSION_NAME);
+    for (const char* ext : surfaceExtensions) {
+        pushUniqueIfAvail(ext);
+    }
+    if (enableValidation) {
+        pushUniqueIfAvail(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+    }
 
     std::vector<const char*> layers;
     if (enableValidation) layers.push_back("VK_LAYER_KHRONOS_validation");
@@ -433,6 +468,7 @@ void VulkanContext::createLogicalDevice() {
     VkPhysicalDeviceVulkan12Features vk12{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     vk12.shaderFloat16 = fp16Supported_ ? VK_TRUE : VK_FALSE;
+    vk12.timelineSemaphore = supportedVk12.timelineSemaphore;
 
     VkPhysicalDeviceSynchronization2Features sync2{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES};
@@ -490,8 +526,22 @@ void VulkanContext::createCommandPools() {
     allocInfo.commandBufferCount = 1;
     VK_CHECK(vkAllocateCommandBuffers(device_, &allocInfo, &oneShotCmd_));
 
+    VkCommandBufferAllocateInfo computeAllocInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    computeAllocInfo.commandPool = computeCommandPool_;
+    computeAllocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    computeAllocInfo.commandBufferCount = 1;
+    VK_CHECK(vkAllocateCommandBuffers(device_, &computeAllocInfo, &computeCmd_));
+
     VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VK_CHECK(vkCreateFence(device_, &fenceInfo, nullptr, &oneShotFence_));
+    VK_CHECK(vkCreateFence(device_, &fenceInfo, nullptr, &computeFence_));
+
+    VkSemaphoreTypeCreateInfo timelineTypeInfo{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+    timelineTypeInfo.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+    timelineTypeInfo.initialValue = 0;
+    VkSemaphoreCreateInfo semInfo{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    semInfo.pNext = &timelineTypeInfo;
+    VK_CHECK(vkCreateSemaphore(device_, &semInfo, nullptr, &computeTimelineSem_));
 }
 
 uint32_t VulkanContext::findMemoryType(uint32_t typeBits, VkMemoryPropertyFlags properties) const {
@@ -621,6 +671,84 @@ bool VulkanContext::pollOneShotAsyncComplete() const {
     VkResult res = vkGetFenceStatus(device_, oneShotFence_);
     if (res == VK_SUCCESS) {
         oneShotInUse_ = false;
+        return true;
+    }
+    return false;
+}
+
+VkCommandBuffer VulkanContext::beginComputeCommands() const {
+    if (computeInUse_) {
+        waitComputeAsync();
+    }
+    computeInUse_ = true;
+    VK_CHECK(vkResetCommandBuffer(computeCmd_, 0));
+    VkCommandBufferBeginInfo beginInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    VK_CHECK(vkBeginCommandBuffer(computeCmd_, &beginInfo));
+    return computeCmd_;
+}
+
+uint64_t VulkanContext::submitComputeAsync(VkCommandBuffer cmd, uint64_t waitTimelineVal) const {
+    VK_CHECK(vkEndCommandBuffer(cmd));
+    const uint64_t signalVal = ++computeTimelineValue_;
+
+    if (cmd == computeCmd_ && computeFence_ != VK_NULL_HANDLE) {
+        VK_CHECK(vkResetFences(device_, 1, &computeFence_));
+    }
+
+    VkTimelineSemaphoreSubmitInfo timelineInfo{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+    VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &cmd;
+
+    if (computeTimelineSem_ != VK_NULL_HANDLE) {
+        if (waitTimelineVal > 0) {
+            timelineInfo.waitSemaphoreValueCount = 1;
+            timelineInfo.pWaitSemaphoreValues = &waitTimelineVal;
+            submit.waitSemaphoreCount = 1;
+            submit.pWaitSemaphores = &computeTimelineSem_;
+            submit.pWaitDstStageMask = &waitStage;
+        }
+        timelineInfo.signalSemaphoreValueCount = 1;
+        timelineInfo.pSignalSemaphoreValues = &signalVal;
+        submit.pNext = &timelineInfo;
+        submit.signalSemaphoreCount = 1;
+        submit.pSignalSemaphores = &computeTimelineSem_;
+    }
+
+    VK_CHECK(vkQueueSubmit(computeQueue_, 1, &submit,
+                           (cmd == computeCmd_) ? computeFence_ : VK_NULL_HANDLE));
+    if (cmd == computeCmd_) computeInUse_ = true;
+    return signalVal;
+}
+
+bool VulkanContext::isTimelineComplete(uint64_t value) const {
+    if (value == 0 || computeTimelineSem_ == VK_NULL_HANDLE) return true;
+    uint64_t completed = 0;
+    if (vkGetSemaphoreCounterValue(device_, computeTimelineSem_, &completed) != VK_SUCCESS) {
+        return false;
+    }
+    if (completed >= value) {
+        if (computeInUse_ && completed >= computeTimelineValue_ && computeFence_ != VK_NULL_HANDLE &&
+            vkGetFenceStatus(device_, computeFence_) == VK_SUCCESS) {
+            computeInUse_ = false;
+        }
+        return true;
+    }
+    return false;
+}
+
+void VulkanContext::waitComputeAsync() const {
+    if (!computeInUse_ || computeFence_ == VK_NULL_HANDLE) return;
+    VK_CHECK(vkWaitForFences(device_, 1, &computeFence_, VK_TRUE, UINT64_MAX));
+    computeInUse_ = false;
+}
+
+bool VulkanContext::pollComputeAsyncComplete() const {
+    if (!computeInUse_ || computeFence_ == VK_NULL_HANDLE) return true;
+    if (vkGetFenceStatus(device_, computeFence_) == VK_SUCCESS) {
+        computeInUse_ = false;
         return true;
     }
     return false;

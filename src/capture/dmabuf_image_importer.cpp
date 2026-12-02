@@ -179,4 +179,84 @@ void DmaBufImageImporter::release(ImportedFrame& frame) {
     frame = ImportedFrame{};
 }
 
+DmaBufImageImporter::~DmaBufImageImporter() {
+    clearCache();
+}
+
+ImportedFrame DmaBufImageImporter::importOrGetCached(const void* bufferKey, uint32_t width, uint32_t height,
+                                                   VkFormat format, bool hasExplicitModifier,
+                                                   uint64_t drmModifier,
+                                                   const std::vector<DmaBufPlane>& planes) {
+    if (!bufferKey || planes.empty()) {
+        return import(width, height, format, hasExplicitModifier, drmModifier, planes);
+    }
+
+    CachedEntry stale;
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        auto it = cache_.find(bufferKey);
+        if (it != cache_.end()) {
+            const CachedEntry& e = it->second;
+            if (e.frame.width == width && e.frame.height == height && e.format == format &&
+                e.hasExplicitModifier == hasExplicitModifier && e.drmModifier == drmModifier &&
+                e.planeCount == planes.size() && e.firstFd == planes[0].fd &&
+                e.firstOffset == planes[0].offset && e.firstStride == planes[0].stride) {
+                return e.frame;
+            }
+            stale = e;
+            cache_.erase(it);
+        }
+    }
+
+    if (stale.frame.image != VK_NULL_HANDLE) {
+        if (vk_.device() != VK_NULL_HANDLE) vkDeviceWaitIdle(vk_.device());
+        release(stale.frame);
+    }
+
+    ImportedFrame fresh = import(width, height, format, hasExplicitModifier, drmModifier, planes);
+    std::lock_guard<std::mutex> lock(cacheMutex_);
+    CachedEntry entry;
+    entry.frame = fresh;
+    entry.format = format;
+    entry.hasExplicitModifier = hasExplicitModifier;
+    entry.drmModifier = drmModifier;
+    entry.planeCount = planes.size();
+    entry.firstFd = planes[0].fd;
+    entry.firstOffset = planes[0].offset;
+    entry.firstStride = planes[0].stride;
+    cache_[bufferKey] = entry;
+    return fresh;
+}
+
+void DmaBufImageImporter::notifyBufferRemoved(const void* bufferKey) {
+    if (!bufferKey) return;
+    CachedEntry removed;
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        auto it = cache_.find(bufferKey);
+        if (it == cache_.end()) return;
+        removed = it->second;
+        cache_.erase(it);
+    }
+    if (removed.frame.image != VK_NULL_HANDLE) {
+        if (vk_.device() != VK_NULL_HANDLE) vk_.waitOneShotAsync();
+        release(removed.frame);
+    }
+}
+
+void DmaBufImageImporter::clearCache() {
+    std::unordered_map<const void*, CachedEntry> local;
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        local.swap(cache_);
+    }
+    if (local.empty()) return;
+    if (vk_.device() != VK_NULL_HANDLE) {
+        vkDeviceWaitIdle(vk_.device());
+    }
+    for (auto& [_, entry] : local) {
+        release(entry.frame);
+    }
+}
+
 }  // namespace lfg::capture

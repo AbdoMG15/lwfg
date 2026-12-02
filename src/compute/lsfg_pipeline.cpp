@@ -1,4 +1,5 @@
 #include "lfg/compute/lsfg_pipeline.hpp"
+#include "lfg/utils/path_utils.hpp"
 
 #include "extraction/dll_reader.hpp"
 #include "extraction/shader_registry.hpp"
@@ -42,12 +43,6 @@ static_assert(sizeof(lsfgvk::backend::ConstantBuffer) == 48,
               "lsfg-vk ConstantBuffer must be 48 bytes");
 
 namespace {
-
-std::string trimString(std::string s) {
-    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
-    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
-    return s;
-}
 
 bool isValidLosslessDll(const std::filesystem::path& p) {
     std::error_code ec;
@@ -103,9 +98,9 @@ std::filesystem::path parseLsfgVkConfDll(const std::filesystem::path& confPath) 
         if (hash != std::string::npos) line.resize(hash);
         auto eq = line.find('=');
         if (eq == std::string::npos) continue;
-        std::string key = trimString(line.substr(0, eq));
+        std::string key = lfg::utils::trimWhitespace(line.substr(0, eq));
         if (key != "dll") continue;
-        std::string val = trimString(line.substr(eq + 1));
+        std::string val = lfg::utils::trimWhitespace(line.substr(eq + 1));
         if (val.size() >= 2 && ((val.front() == '"' && val.back() == '"') ||
                                 (val.front() == '\'' && val.back() == '\''))) {
             val = val.substr(1, val.size() - 2);
@@ -167,13 +162,17 @@ lsfgvk::backend::Ctx makeBackendCtx(
     };
 }
 
-std::vector<vk::Image> makeDestImages(const vk::Vulkan& vk, VkExtent2D extent, size_t count) {
+std::vector<vk::Image> makeDestImages(const vk::Vulkan& vk, VkExtent2D extent, size_t count,
+                                      const std::vector<uint32_t>& queueFamilies) {
+    constexpr VkFormat dstFormat = VK_FORMAT_R8G8B8A8_UNORM;
     std::vector<vk::Image> imgs;
     imgs.reserve(count);
     for (size_t i = 0; i < count; ++i) {
         imgs.emplace_back(
-            vk, extent, VK_FORMAT_R8G8B8A8_UNORM,
-            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+            vk, extent, dstFormat,
+            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            std::nullopt, std::nullopt, queueFamilies);
     }
     return imgs;
 }
@@ -231,12 +230,13 @@ struct LsfgPipeline::ResolutionState {
                     VkImage slot0Image, VkImageView slot0View,
                     VkImage slot1Image, VkImageView slot1View,
                     VkExtent2D sourceExtent, VkExtent2D flowExtent,
-                    float invFlow, bool perf)
+                    float invFlow, bool perf,
+                    const std::vector<uint32_t>& sharedFamilies)
         : ctx(makeBackendCtx(vk, shaders, sourceExtent, flowExtent, invFlow, perf, kOutputSlots)),
           sourceImages(
               vk::Image(slot0Image, slot0View, sourceExtent),
               vk::Image(slot1Image, slot1View, sourceExtent)),
-          destImages(makeDestImages(vk, sourceExtent, kOutputSlots)),
+          destImages(makeDestImages(vk, sourceExtent, kOutputSlots, sharedFamilies)),
           blackImage(vk, VkExtent2D{4, 4}),
           mipmaps(ctx, sourceImages),
           alpha0{
@@ -307,35 +307,8 @@ struct LsfgPipeline::ResolutionState {
 };
 
 std::filesystem::path LsfgPipeline::resolveExplicitDllPath(const std::string& explicitPath) {
-    std::string s = trimString(explicitPath);
-    if (s.size() >= 2 && ((s.front() == '"' && s.back() == '"') ||
-                          (s.front() == '\'' && s.back() == '\''))) {
-        s = trimString(s.substr(1, s.size() - 2));
-    }
-    if (s.rfind("file://", 0) == 0) {
-        s = s.substr(7);
-        std::string decoded;
-        decoded.reserve(s.size());
-        for (size_t i = 0; i < s.size(); ++i) {
-            if (s[i] == '%' && i + 2 < s.size() &&
-                std::isxdigit(static_cast<unsigned char>(s[i + 1])) &&
-                std::isxdigit(static_cast<unsigned char>(s[i + 2]))) {
-                char hex[3] = {s[i + 1], s[i + 2], '\0'};
-                decoded.push_back(static_cast<char>(std::strtol(hex, nullptr, 16)));
-                i += 2;
-            } else {
-                decoded.push_back(s[i]);
-            }
-        }
-        s = trimString(decoded);
-    }
+    const std::string s = lfg::utils::sanitizePathInput(explicitPath);
     if (s.empty()) return {};
-    if (s[0] == '~') {
-        if (const char* home = std::getenv("HOME"); home && *home) {
-            if (s.size() == 1) s = home;
-            else if (s[1] == '/') s = std::string(home) + s.substr(1);
-        }
-    }
 
     const std::filesystem::path p(s);
     const std::filesystem::path kRel =
@@ -523,15 +496,20 @@ void LsfgPipeline::configure(uint32_t width, uint32_t height, int flowScale, boo
     const float invFlow = 100.0f / static_cast<float>(flowScale_);
     const VkExtent2D sourceExtent{width_, height_};
     const VkExtent2D flowExtent{
-        std::max(64u, static_cast<uint32_t>(static_cast<float>(width_) / invFlow)),
-        std::max(64u, static_cast<uint32_t>(static_cast<float>(height_) / invFlow))
+        std::max(128u, static_cast<uint32_t>(static_cast<float>(width_) / invFlow)),
+        std::max(128u, static_cast<uint32_t>(static_cast<float>(height_) / invFlow))
     };
+
+    std::vector<uint32_t> sharedFamilies;
+    if (vk_.queueFamilies().hasDedicatedCompute()) {
+        sharedFamilies = {vk_.queueFamilies().graphicsPresent, vk_.queueFamilies().compute};
+    }
 
     try {
         res_ = std::make_unique<ResolutionState>(
             backend_->vk, backend_->shaders,
             slot0Image, slot0View, slot1Image, slot1View,
-            sourceExtent, flowExtent, invFlow, perfMode_);
+            sourceExtent, flowExtent, invFlow, perfMode_, sharedFamilies);
 
         std::vector<VkImage> imagesToInit;
         imagesToInit.reserve(256);
@@ -557,7 +535,7 @@ void LsfgPipeline::configure(uint32_t width, uint32_t height, int flowScale, boo
             }
         }
 
-        VkCommandBuffer initCmd = vk_.beginOneShotCommands(vk_.graphicsCommandPool());
+        VkCommandBuffer initCmd = vk_.beginOneShotCommands(vk_.computeCommandPool());
         std::vector<VkImageMemoryBarrier2> initBarriers;
         initBarriers.reserve(imagesToInit.size());
         for (VkImage img : imagesToInit) {
@@ -594,7 +572,7 @@ void LsfgPipeline::configure(uint32_t width, uint32_t height, int flowScale, boo
         dep2.memoryBarrierCount = 1;
         dep2.pMemoryBarriers = &afterClear;
         vkCmdPipelineBarrier2(initCmd, &dep2);
-        vk_.endOneShotCommands(vk_.graphicsCommandPool(), vk_.graphicsPresentQueue(), initCmd);
+        vk_.endOneShotCommands(vk_.computeCommandPool(), vk_.computeQueue(), initCmd);
 
         for (uint32_t k = 0; k < kOutputSlots; ++k) {
             outputs_[k].image = res_->destImages.at(k).handle();

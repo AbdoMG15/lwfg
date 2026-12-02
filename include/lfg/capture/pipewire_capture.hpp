@@ -43,7 +43,8 @@ public:
     PipeWireCapture(const PipeWireCapture&) = delete;
     PipeWireCapture& operator=(const PipeWireCapture&) = delete;
 
-    void start(const CaptureTarget& target, bool linearModifierOnly = false, bool forceShmOnly = false);
+    void start(const CaptureTarget& target, bool linearModifierOnly = false,
+               bool forceShmOnly = false);
     void stop();
 
     WaitStatus waitForBuffer(int timeoutMs, CaptureBuffer& out);
@@ -72,9 +73,18 @@ private:
     pw_stream* stream_ = nullptr;
     spa_hook streamListener_{};
 
+    struct FormatCandidate {
+        spa_video_format spaFormat = SPA_VIDEO_FORMAT_UNKNOWN;
+        VkFormat vkFormat = VK_FORMAT_UNDEFINED;
+        std::vector<uint64_t> modifiers;
+    };
+
+    const FormatCandidate* findCandidate(spa_video_format fmt) const;
+    void clearCandidateModifiers();
+
     bool linearModifierOnly_ = false;
     bool forceShmOnly_ = false;
-    std::vector<uint64_t> modifiers_;
+    std::vector<FormatCandidate> candidates_;
 
     VkFormat vkFormat_ = VK_FORMAT_UNDEFINED;
     bool formatNegotiated_ = false;

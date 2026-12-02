@@ -32,17 +32,20 @@ FrameGenerator::FrameGenerator(const Options& options) : options_(options) {
     } else {
         options_.targetFps = std::clamp(options_.targetFps, 30, kMaxTargetFps);
     }
-    options_.panelWidth = std::clamp(options_.panelWidth, 340, 1920);
-    options_.panelHeight = std::clamp(options_.panelHeight, 380, 1440);
+    if (options_.panelWidth > 0)  options_.panelWidth  = std::clamp(options_.panelWidth, 640, 3840);
+    if (options_.panelHeight > 0) options_.panelHeight = std::clamp(options_.panelHeight, 420, 2160);
 
     initVulkanBackend(options_.gpuIndex, options_.nvidia ? GpuPreference::Nvidia : GpuPreference::Auto);
+
+    options_.openAtStartup = isOpenAtStartupEnabled();
 
     std::string gpuLabel = vk_->selectedGpuInfo().shortLabel;
     controlPanel_ = std::make_unique<present::ControlPanel>(
         options_.displayIndex, options_.multiplier, options_.adaptive, options_.targetFps,
         options_.showFps, options_.toggleHotkey, gpuLabel,
         options_.panelWidth, options_.panelHeight, options_.flowScale, options_.performanceMode,
-        options_.dllPath, options_.vsync);
+        options_.dllPath, options_.vsync, options_.minimizeToTray,
+        options_.openAtStartup);
     if (controlPanel_) {
         const bool lsfgOk = lsfg_ && lsfg_->isAvailable();
         controlPanel_->setLsfgActive(lsfgOk);
@@ -101,6 +104,7 @@ void FrameGenerator::initVulkanBackend(int gpuIndex, GpuPreference pref) {
 void FrameGenerator::teardownVulkanBackend() {
     if (vk_) {
         vk_->waitOneShotAsync();
+        vk_->waitComputeAsync();
         vkDeviceWaitIdle(vk_->device());
         clearPrefetchedFrame();
         resetPacerState(false);
@@ -184,6 +188,7 @@ bool FrameGenerator::switchGpu(int targetGpuIndex) {
 
 void FrameGenerator::destroySlots() {
     clearPendingUniqueFrame();
+    if (importer_) importer_->clearCache();
     for (auto& slot : slots_) {
         if (slot.view) vkDestroyImageView(vk_->device(), slot.view, nullptr);
         if (slot.image) vkDestroyImage(vk_->device(), slot.image, nullptr);
@@ -247,10 +252,13 @@ void FrameGenerator::ensureThumbResources() {
     }
     destroyThumbResources();
 
+    constexpr VkFormat thumbFmt = VK_FORMAT_B8G8R8A8_UNORM;
+    constexpr VkDeviceSize thumbBytes = kThumbBytes;
+
     try {
         VkImageCreateInfo imgInfo{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         imgInfo.imageType = VK_IMAGE_TYPE_2D;
-        imgInfo.format = VK_FORMAT_B8G8R8A8_UNORM;
+        imgInfo.format = thumbFmt;
         imgInfo.extent = {kThumbW, kThumbH, 1};
         imgInfo.mipLevels = 1;
         imgInfo.arrayLayers = 1;
@@ -267,7 +275,7 @@ void FrameGenerator::ensureThumbResources() {
         VK_CHECK(vkBindImageMemory(vk_->device(), thumbImage_, thumbImageMemory_, 0));
 
         VkBufferCreateInfo bufInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        bufInfo.size = kThumbBytes;
+        bufInfo.size = thumbBytes;
         bufInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         bufInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         VK_CHECK(vkCreateBuffer(vk_->device(), &bufInfo, nullptr, &thumbBuffer_));
@@ -284,7 +292,7 @@ void FrameGenerator::ensureThumbResources() {
         VK_CHECK(vkBindBufferMemory(vk_->device(), thumbBuffer_, thumbBufferMemory_, 0));
 
         void* mapped = nullptr;
-        VK_CHECK(vkMapMemory(vk_->device(), thumbBufferMemory_, 0, kThumbBytes, 0, &mapped));
+        VK_CHECK(vkMapMemory(vk_->device(), thumbBufferMemory_, 0, thumbBytes, 0, &mapped));
         thumbMapped_ = static_cast<uint8_t*>(mapped);
     } catch (...) {
         destroyThumbResources();
@@ -432,7 +440,7 @@ void FrameGenerator::recordThumbDownsample(VkCommandBuffer cmd, VkImage srcImage
 
 void FrameGenerator::commitCurrentThumb() {
     if (!thumbMapped_) return;
-    std::memcpy(lastUniqueThumb_.data(), thumbMapped_, static_cast<size_t>(kThumbBytes));
+    std::memcpy(lastUniqueThumb_.data(), thumbMapped_, kThumbBytes);
     hasLastUniqueThumb_ = true;
 }
 
@@ -576,6 +584,8 @@ bool FrameGenerator::startCaptureSession(bool autoSelectActiveWindow) {
 
 void FrameGenerator::clearPendingUniqueFrame() {
     pendingUniqueValid_ = false;
+    pendingInTargetSlot_ = false;
+    pendingTargetSlot_ = -1;
     pendingUniqueCount_ = 0;
     pendingUniquePeriodMs_ = 16.6667;
     pendingUniqueJitterMs_ = 0.0;
@@ -587,6 +597,7 @@ void FrameGenerator::clearPrefetchedFrame() {
     prefetchedValid_ = false;
     prefetchedSlot_ = -1;
     prefetchedFidx_ = 0;
+    prefetchedTimelineVal_ = 0;
     prefetchedJitterMs_ = 0.0;
     prefetchedArrival_ = {};
     prefetchedStart_ = {};
@@ -620,12 +631,16 @@ void FrameGenerator::resetPacerState(bool keepTimingEma) {
 }
 
 void FrameGenerator::stopCaptureSession() {
-    if (vk_) vk_->waitOneShotAsync();
+    if (vk_) {
+        vk_->waitOneShotAsync();
+        vk_->waitComputeAsync();
+    }
     clearPrefetchedFrame();
     if (capture_) {
         capture_->stop();
         capture_.reset();
     }
+    if (importer_) importer_->clearCache();
     if (portal_) {
         portal_->close();
         portal_.reset();
@@ -660,7 +675,10 @@ void FrameGenerator::handleControlAction(present::ControlAction action) {
                     break;
                 }
             }
-            if (vk_) vk_->waitOneShotAsync();
+            if (vk_) {
+                vk_->waitOneShotAsync();
+                vk_->waitComputeAsync();
+            }
             clearPrefetchedFrame();
             resetPacerState(false);
             generating_ = true;
@@ -691,6 +709,48 @@ void FrameGenerator::handleControlAction(present::ControlAction action) {
             stopCaptureSession();
             if (controlPanel_) controlPanel_->setGenerating(false);
             std::fprintf(stderr, "[lfg] >>> Frame Generation STOPPED (Streaming ended) <<<\n");
+            break;
+        }
+        case present::ControlAction::SetModeFixed: {
+            options_.adaptive = false;
+            options_.multiplier = std::clamp(options_.multiplier, 2, kMaxMultiplier);
+            effectiveMultiplier_ = 0;
+            adaptivePhaseMs_ = 0.0;
+            adaptiveGpuCapMult_ = static_cast<double>(kMaxAdaptiveMultiplier);
+            if (controlPanel_) {
+                controlPanel_->setMode(false, options_.multiplier);
+                controlPanel_->setStatusNotice("");
+            }
+            saveSettings(options_);
+            std::fprintf(stderr, "[lfg] >>> Mode switched to Fixed %dX <<<\n", options_.multiplier);
+            break;
+        }
+        case present::ControlAction::MultiplierDown: {
+            options_.adaptive = false;
+            options_.multiplier = std::clamp(options_.multiplier - 1, 2, kMaxMultiplier);
+            effectiveMultiplier_ = 0;
+            adaptivePhaseMs_ = 0.0;
+            adaptiveGpuCapMult_ = static_cast<double>(kMaxAdaptiveMultiplier);
+            if (controlPanel_) {
+                controlPanel_->setMode(false, options_.multiplier);
+                controlPanel_->setStatusNotice("");
+            }
+            saveSettings(options_);
+            std::fprintf(stderr, "[lfg] >>> Multiplier set to %dX <<<\n", options_.multiplier);
+            break;
+        }
+        case present::ControlAction::MultiplierUp: {
+            options_.adaptive = false;
+            options_.multiplier = std::clamp(options_.multiplier + 1, 2, kMaxMultiplier);
+            effectiveMultiplier_ = 0;
+            adaptivePhaseMs_ = 0.0;
+            adaptiveGpuCapMult_ = static_cast<double>(kMaxAdaptiveMultiplier);
+            if (controlPanel_) {
+                controlPanel_->setMode(false, options_.multiplier);
+                controlPanel_->setStatusNotice("");
+            }
+            saveSettings(options_);
+            std::fprintf(stderr, "[lfg] >>> Multiplier set to %dX <<<\n", options_.multiplier);
             break;
         }
         case present::ControlAction::SetMode2X: {
@@ -928,7 +988,10 @@ void FrameGenerator::handleControlAction(present::ControlAction action) {
             options_.vsync = !options_.vsync;
             adaptiveGpuCapMult_ = static_cast<double>(kMaxAdaptiveMultiplier);
             if (overlay_) {
-                if (vk_) vk_->waitOneShotAsync();
+                if (vk_) {
+                    vk_->waitOneShotAsync();
+                    vk_->waitComputeAsync();
+                }
                 clearPrefetchedFrame();
                 resetPacerState(true);
                 lastPresentedOutputSlot_ = -1;
@@ -940,6 +1003,41 @@ void FrameGenerator::handleControlAction(present::ControlAction action) {
             std::fprintf(stderr, "[lfg] >>> VSync: %s <<<\n",
                          options_.vsync ? "ON (FIFO - monitor Hz cap)"
                                         : "OFF (IMMEDIATE/MAILBOX - uncapped FPS)");
+            break;
+        }
+        case present::ControlAction::ToggleMinimizeToTray: {
+            options_.minimizeToTray = !options_.minimizeToTray;
+            if (controlPanel_) {
+                controlPanel_->setMinimizeToTray(options_.minimizeToTray);
+                controlPanel_->setStatusNotice(options_.minimizeToTray
+                    ? "MINIMIZE -> SYSTEM TRAY"
+                    : "MINIMIZE -> TASKBAR");
+            }
+            saveSettings(options_);
+            std::fprintf(stderr, "[lfg] >>> Minimize button behavior: %s <<<\n",
+                         options_.minimizeToTray ? "System Tray" : "Taskbar");
+            break;
+        }
+        case present::ControlAction::ToggleOpenAtStartup: {
+            const bool target = !options_.openAtStartup;
+            if (setOpenAtStartup(target)) {
+                options_.openAtStartup = target;
+                if (controlPanel_) {
+                    controlPanel_->setOpenAtStartup(options_.openAtStartup);
+                    controlPanel_->setStatusNotice(options_.openAtStartup
+                        ? "OPEN WITH STARTUP ENABLED"
+                        : "OPEN WITH STARTUP DISABLED");
+                }
+                saveSettings(options_);
+                std::fprintf(stderr, "[lfg] >>> Open with startup: %s <<<\n",
+                             options_.openAtStartup ? "ENABLED" : "DISABLED");
+            } else {
+                if (controlPanel_) {
+                    controlPanel_->setStatusNotice("FAILED TO UPDATE STARTUP ENTRY");
+                }
+                std::fprintf(stderr, "[lfg] Failed to %s autostart entry at '%s'\n",
+                             target ? "create" : "remove", autostartFilePath().c_str());
+            }
             break;
         }
         case present::ControlAction::DllPathChanged: {
@@ -957,6 +1055,7 @@ void FrameGenerator::handleControlAction(present::ControlAction action) {
             options_.dllPath = resolved.string();
             if (vk_) {
                 vk_->waitOneShotAsync();
+                vk_->waitComputeAsync();
                 clearPrefetchedFrame();
                 resetPacerState(false);
                 vkDeviceWaitIdle(vk_->device());
@@ -995,6 +1094,7 @@ void FrameGenerator::handleControlAction(present::ControlAction action) {
             options_.dllPath = found.string();
             if (vk_) {
                 vk_->waitOneShotAsync();
+                vk_->waitComputeAsync();
                 clearPrefetchedFrame();
                 resetPacerState(false);
                 vkDeviceWaitIdle(vk_->device());
@@ -1039,6 +1139,7 @@ bool FrameGenerator::ensureResources(uint32_t width, uint32_t height, const capt
     }
 
     vk_->waitOneShotAsync();
+    vk_->waitComputeAsync();
     clearPrefetchedFrame();
     vkDeviceWaitIdle(vk_->device());
     resetPacerState(true);
@@ -1047,18 +1148,27 @@ bool FrameGenerator::ensureResources(uint32_t width, uint32_t height, const capt
     ++resourceEpoch_;
     destroySlots();
 
+    constexpr VkFormat slotFormat = VK_FORMAT_B8G8R8A8_UNORM;
+    const bool concurrentSlots = vk_->queueFamilies().hasDedicatedCompute();
+    const std::array<uint32_t, 2> slotQueueFamilies = {
+        vk_->queueFamilies().graphicsPresent,
+        vk_->queueFamilies().compute,
+    };
+
     try {
         for (auto& slot : slots_) {
             VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
             info.imageType = VK_IMAGE_TYPE_2D;
-            info.format = VK_FORMAT_B8G8R8A8_UNORM;
+            info.format = slotFormat;
             info.extent = {width, height, 1};
             info.mipLevels = 1;
             info.arrayLayers = 1;
             info.samples = VK_SAMPLE_COUNT_1_BIT;
             info.tiling = VK_IMAGE_TILING_OPTIMAL;
             info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-            info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            info.sharingMode = concurrentSlots ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE;
+            info.queueFamilyIndexCount = concurrentSlots ? 2u : 0u;
+            info.pQueueFamilyIndices = concurrentSlots ? slotQueueFamilies.data() : nullptr;
             info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
             VK_CHECK(vkCreateImage(vk_->device(), &info, nullptr, &slot.image));
 
@@ -1070,7 +1180,7 @@ bool FrameGenerator::ensureResources(uint32_t width, uint32_t height, const capt
             VkImageViewCreateInfo viewInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
             viewInfo.image = slot.image;
             viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
-            viewInfo.format = VK_FORMAT_B8G8R8A8_UNORM;
+            viewInfo.format = slotFormat;
             viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             VK_CHECK(vkCreateImageView(vk_->device(), &viewInfo, nullptr, &slot.view));
         }
@@ -1078,7 +1188,7 @@ bool FrameGenerator::ensureResources(uint32_t width, uint32_t height, const capt
         {
             VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
             info.imageType = VK_IMAGE_TYPE_2D;
-            info.format = VK_FORMAT_B8G8R8A8_UNORM;
+            info.format = slotFormat;
             info.extent = {width, height, 1};
             info.mipLevels = 1;
             info.arrayLayers = 1;
@@ -1155,6 +1265,7 @@ void FrameGenerator::configureLsfgResources() {
     }
     options_.flowScale = std::clamp(options_.flowScale, 25, 100);
     vk_->waitOneShotAsync();
+    vk_->waitComputeAsync();
     clearPrefetchedFrame();
     vkDeviceWaitIdle(vk_->device());
     resetPacerState(true);
@@ -1180,7 +1291,8 @@ void FrameGenerator::configureLsfgResources() {
     lsfgFrameIndex_ = 0;
     std::fprintf(stderr,
                  "[lsfg] Configured LSFG 3.1 pipeline: %ux%u | Flow Scale %d%% | %s Mode\n",
-                 frameWidth_, frameHeight_, options_.flowScale,
+                 frameWidth_, frameHeight_,
+                 options_.flowScale,
                  options_.performanceMode ? "Performance" : "Quality");
 }
 
@@ -1285,10 +1397,12 @@ void FrameGenerator::uploadViaStagingBuffer(const capture::CaptureBuffer& buffer
     const uint32_t h = buffer.height;
     const uint32_t srcStride = buffer.planes[0].stride;
     const uint32_t srcOffset = buffer.planes[0].offset;
-    const uint32_t dstRowBytes = w * 4u;
+    constexpr uint32_t kBpp = 4u;
+    const uint32_t srcRowBytes = w * kBpp;
+    const uint32_t dstRowBytes = w * kBpp;
     const VkDeviceSize totalDstBytes = static_cast<VkDeviceSize>(dstRowBytes) * h;
 
-    if (srcStride < dstRowBytes) {
+    if (srcStride < srcRowBytes) {
         throw std::runtime_error("uploadViaStagingBuffer: invalid source stride");
     }
 
@@ -1301,7 +1415,7 @@ void FrameGenerator::uploadViaStagingBuffer(const capture::CaptureBuffer& buffer
     } else {
         int fd = buffer.planes[0].fd;
         if (fd < 0) throw std::runtime_error("uploadViaStagingBuffer: invalid fd");
-        size_t minNeeded = static_cast<size_t>(srcOffset) + static_cast<size_t>(srcStride) * (h - 1) + dstRowBytes;
+        size_t minNeeded = static_cast<size_t>(srcOffset) + static_cast<size_t>(srcStride) * (h - 1) + srcRowBytes;
         off_t fdEnd = ::lseek(fd, 0, SEEK_END);
         if (fdEnd > 0 && static_cast<size_t>(fdEnd) >= minNeeded) {
             mappedLen = static_cast<size_t>(fdEnd);
@@ -1324,17 +1438,18 @@ void FrameGenerator::uploadViaStagingBuffer(const capture::CaptureBuffer& buffer
         ensureStagingBuffer(totalDstBytes);
         const uint8_t* srcRow = mappedBase + srcOffset;
         uint8_t* dstRow = static_cast<uint8_t*>(stagingMapped_);
-        const bool swizzleRgbaToBgra = (buffer.format == VK_FORMAT_R8G8B8A8_UNORM);
 
-        if (!swizzleRgbaToBgra && srcStride == dstRowBytes) {
-            std::memcpy(dstRow, srcRow, static_cast<size_t>(totalDstBytes));
-        } else if (!swizzleRgbaToBgra) {
-            for (uint32_t y = 0; y < h; ++y) {
-                std::memcpy(dstRow + static_cast<size_t>(y) * dstRowBytes,
-                            srcRow + static_cast<size_t>(y) * srcStride,
-                            dstRowBytes);
+        if (buffer.format == VK_FORMAT_B8G8R8A8_UNORM) {
+            if (srcStride == dstRowBytes) {
+                std::memcpy(dstRow, srcRow, static_cast<size_t>(totalDstBytes));
+            } else {
+                for (uint32_t y = 0; y < h; ++y) {
+                    std::memcpy(dstRow + static_cast<size_t>(y) * dstRowBytes,
+                                srcRow + static_cast<size_t>(y) * srcStride,
+                                dstRowBytes);
+                }
             }
-        } else {
+        } else if (buffer.format == VK_FORMAT_R8G8B8A8_UNORM) {
             for (uint32_t y = 0; y < h; ++y) {
                 const uint8_t* s = srcRow + static_cast<size_t>(y) * srcStride;
                 uint8_t* d = dstRow + static_cast<size_t>(y) * dstRowBytes;
@@ -1395,9 +1510,9 @@ void FrameGenerator::copyIntoSlot(const capture::CaptureBuffer& buffer, FrameSlo
                                     (!vk_->isCrossGpuLikely() || !buffer.hasExplicitModifier || buffer.modifier == 0);
     if (canTryDirectImport) {
         try {
-            capture::ImportedFrame imported = importer_->import(buffer.width, buffer.height, buffer.format,
-                                                                buffer.hasExplicitModifier, buffer.modifier,
-                                                                buffer.planes);
+            capture::ImportedFrame imported = importer_->importOrGetCached(
+                buffer.pwBuffer, buffer.width, buffer.height, buffer.format,
+                buffer.hasExplicitModifier, buffer.modifier, buffer.planes);
             try {
                 VkCommandBuffer cmd = vk_->beginOneShotCommands(vk_->graphicsCommandPool());
 
@@ -1447,11 +1562,9 @@ void FrameGenerator::copyIntoSlot(const capture::CaptureBuffer& buffer, FrameSlo
 
                 vk_->endOneShotCommands(vk_->graphicsCommandPool(), vk_->graphicsPresentQueue(), cmd);
             } catch (...) {
-                importer_->release(imported);
                 if (buffer.isDmaBuf) syncDmaBufRead(primaryFd, false);
                 throw;
             }
-            importer_->release(imported);
             if (buffer.isDmaBuf) syncDmaBufRead(primaryFd, false);
             return;
         } catch (const std::exception& e) {
@@ -1485,17 +1598,20 @@ bool FrameGenerator::waitUntilTime(std::chrono::steady_clock::time_point targetT
 
         auto remUs = std::chrono::duration_cast<std::chrono::microseconds>(targetTime - now).count();
 
+        const bool canDirectSlot = allowPrefetch && currentSlot >= 0 && !prefetchedValid_ &&
+                                   vk_ && vk_->pollComputeAsyncComplete();
         if (allowCaptureDrain && !prefetchedValid_ && remUs >= 1500 &&
             capture_ && capture_->hasPendingFrame() &&
             vk_ && vk_->pollOneShotAsyncComplete()) {
-            pollAndClassifyPendingCapture();
+            const int directSlot = canDirectSlot ? ((currentSlot == 0) ? 1 : 0) : -1;
+            pollAndClassifyPendingCapture(directSlot);
             now = Clock::now();
             if (now >= targetTime) break;
             remUs = std::chrono::duration_cast<std::chrono::microseconds>(targetTime - now).count();
         }
 
         if (allowPrefetch && pendingUniqueValid_ && !prefetchedValid_ && remUs >= 1500 &&
-            vk_ && vk_->pollOneShotAsyncComplete()) {
+            vk_ && vk_->pollOneShotAsyncComplete() && vk_->pollComputeAsyncComplete()) {
             promotePendingToPrefetch(currentSlot, nextFidx);
             now = Clock::now();
             if (now >= targetTime) break;
@@ -1541,12 +1657,20 @@ bool FrameGenerator::waitUntilTime(std::chrono::steady_clock::time_point targetT
     return running_ && generating_;
 }
 
-bool FrameGenerator::pollAndClassifyPendingCapture() {
+bool FrameGenerator::pollAndClassifyPendingCapture(int directTargetSlot) {
     if (!generating_ || !running_ || !capture_ || !vk_ || !lsfg_ ||
         !lsfg_->isAvailable() || !lsfg_->isConfigured()) {
         return false;
     }
-    if (pendingSlot_.image == VK_NULL_HANDLE || vk_->isOneShotAsyncPending()) {
+    if (vk_->isOneShotAsyncPending()) {
+        return false;
+    }
+    const bool useDirectSlot =
+        (directTargetSlot >= 0 && directTargetSlot < 2 &&
+         slots_[directTargetSlot].image != VK_NULL_HANDLE &&
+         !vk_->isComputeAsyncPending());
+    FrameSlot& dstSlot = useDirectSlot ? slots_[directTargetSlot] : pendingSlot_;
+    if (dstSlot.image == VK_NULL_HANDLE) {
         return false;
     }
 
@@ -1560,7 +1684,7 @@ bool FrameGenerator::pollAndClassifyPendingCapture() {
 
     const auto pfStart = std::chrono::steady_clock::now();
     try {
-        copyIntoSlot(nextBuf, pendingSlot_);
+        copyIntoSlot(nextBuf, dstSlot);
     } catch (...) {
         capture_->releaseBuffer(nextBuf);
         return false;
@@ -1581,6 +1705,8 @@ bool FrameGenerator::pollAndClassifyPendingCapture() {
     recordUniqueFrameTiming(arrival, rawPeriodMs, rawJitterMs, periodMs, jitterMs);
 
     pendingUniqueValid_ = true;
+    pendingInTargetSlot_ = useDirectSlot;
+    pendingTargetSlot_ = useDirectSlot ? directTargetSlot : -1;
     ++pendingUniqueCount_;
     pendingUniquePeriodMs_ = periodMs;
     pendingUniqueJitterMs_ = jitterMs;
@@ -1593,7 +1719,7 @@ bool FrameGenerator::promotePendingToPrefetch(int currentSlot, uint64_t nextFidx
     if (prefetchedValid_ || !pendingUniqueValid_ || currentSlot < 0 ||
         !generating_ || !running_ || !vk_ || !lsfg_ ||
         !lsfg_->isAvailable() || !lsfg_->isConfigured() ||
-        pendingSlot_.image == VK_NULL_HANDLE || vk_->isOneShotAsyncPending()) {
+        vk_->isOneShotAsyncPending() || vk_->isComputeAsyncPending()) {
         return false;
     }
     const int nextSlot = (currentSlot == 0) ? 1 : 0;
@@ -1604,10 +1730,14 @@ bool FrameGenerator::promotePendingToPrefetch(int currentSlot, uint64_t nextFidx
         ++fidx;
     }
 
-    VkCommandBuffer preCmd = vk_->beginOneShotCommands(vk_->graphicsCommandPool());
-    recordImageCopyToSlot(preCmd, pendingSlot_.image, slots_[nextSlot].image, frameWidth_, frameHeight_);
+    if (!(pendingInTargetSlot_ && pendingTargetSlot_ == nextSlot)) {
+        if (pendingSlot_.image == VK_NULL_HANDLE) return false;
+        copyPendingIntoSlot(slots_[nextSlot]);
+    }
+
+    VkCommandBuffer preCmd = vk_->beginComputeCommands();
     lsfg_->recordPrepassOnly(preCmd, fidx);
-    vk_->submitOneShotAsync(vk_->graphicsPresentQueue(), preCmd);
+    prefetchedTimelineVal_ = vk_->submitComputeAsync(preCmd);
 
     prefetchedValid_ = true;
     prefetchedSlot_ = nextSlot;
@@ -1727,16 +1857,30 @@ void FrameGenerator::run() {
         if (!running_) break;
 
         if (!sessionActive_ || !capture_) {
-            if (vk_) vk_->waitOneShotAsync();
+            if (vk_) {
+                vk_->waitOneShotAsync();
+                vk_->waitComputeAsync();
+            }
             clearPrefetchedFrame();
             clearPendingUniqueFrame();
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             continue;
         }
 
+        if (generating_ && !options_.monitorCapture && overlay_ && frameWidth_ > 0 &&
+            (frameWidth_ < overlay_->extent().width || frameHeight_ < overlay_->extent().height)) {
+            const auto nowTrack = std::chrono::steady_clock::now();
+            if (lastWindowTrackTime_.time_since_epoch().count() == 0 ||
+                nowTrack - lastWindowTrackTime_ >= std::chrono::milliseconds(500)) {
+                lastWindowTrackTime_ = nowTrack;
+                overlay_->pollWindowPosition(frameWidth_, frameHeight_);
+            }
+        }
+
         if (prefetchedValid_) {
             const int pfSlot = prefetchedSlot_;
             const uint64_t pfFidx = prefetchedFidx_;
+            const uint64_t pfTimelineVal = prefetchedTimelineVal_;
             const double pfPeriodMs = prefetchedPeriodMs_;
             const double pfJitterMs = prefetchedJitterMs_;
             const auto pfArrival = prefetchedArrival_;
@@ -1749,23 +1893,28 @@ void FrameGenerator::run() {
                 lastRealFrameTime = pfStart;
                 if (overlay_) overlay_->show();
 
-                const int presented = renderCycle(slots_[newestSlot_], pfStart, pfArrival, pfPeriodMs, pfJitterMs, true);
+                const int presented = renderCycle(
+                    slots_[newestSlot_], pfStart, pfArrival, pfPeriodMs, pfJitterMs, true, pfTimelineVal);
                 recordCycleStats(presented, pfPeriodMs, true);
                 continue;
             } else if (vk_) {
                 vk_->waitOneShotAsync();
+                vk_->waitComputeAsync();
             }
         } else if (pendingUniqueValid_) {
             const double pendingPeriodMs = pendingUniquePeriodMs_;
             const double pendingJitterMs = pendingUniqueJitterMs_;
             const auto pendingArrival = pendingUniqueArrival_;
             const auto pendingStart = pendingUniqueStart_;
+            const int slotIndex = (newestSlot_ == 0) ? 1 : 0;
+            const bool alreadyInSlot = (pendingInTargetSlot_ && pendingTargetSlot_ == slotIndex);
             clearPendingUniqueFrame();
 
             if (generating_ && lsfg_ && lsfg_->isAvailable() && lsfg_->isConfigured() &&
-                pendingSlot_.image != VK_NULL_HANDLE) {
-                const int slotIndex = (newestSlot_ == 0) ? 1 : 0;
-                copyPendingIntoSlot(slots_[slotIndex]);
+                slots_[slotIndex].image != VK_NULL_HANDLE) {
+                if (!alreadyInSlot && pendingSlot_.image != VK_NULL_HANDLE) {
+                    copyPendingIntoSlot(slots_[slotIndex]);
+                }
                 newestSlot_ = slotIndex;
                 lastRealFrameTime = pendingStart;
                 if ((lsfgFrameIndex_ & 1u) != static_cast<uint64_t>(newestSlot_)) {
@@ -1774,7 +1923,7 @@ void FrameGenerator::run() {
                 if (overlay_) overlay_->show();
 
                 const int presented =
-                    renderCycle(slots_[newestSlot_], pendingStart, pendingArrival, pendingPeriodMs, pendingJitterMs, false);
+                    renderCycle(slots_[newestSlot_], pendingStart, pendingArrival, pendingPeriodMs, pendingJitterMs, false, 0);
                 recordCycleStats(presented, pendingPeriodMs, true);
                 continue;
             }
@@ -1978,12 +2127,13 @@ void FrameGenerator::run() {
                 std::fprintf(stderr, "[lfg] receiving frames (%ux%u) — waiting for frame 2 to start LSFG 3.1\n",
                              frameWidth_, frameHeight_);
                 lsfgFrameIndex_ = static_cast<uint64_t>(newestSlot_);
-                VkCommandBuffer preCmd = vk_->beginOneShotCommands(vk_->graphicsCommandPool());
+                VkCommandBuffer preCmd = vk_->beginComputeCommands();
                 lsfg_->recordPrepassOnly(preCmd, lsfgFrameIndex_++);
-                vk_->endOneShotCommands(vk_->graphicsCommandPool(), vk_->graphicsPresentQueue(), preCmd);
+                const uint64_t preVal = vk_->submitComputeAsync(preCmd);
                 if (overlay_) {
-                    overlay_->waitForIdle();
-                    if (overlay_->presentImage(slots_[newestSlot_].image, VK_IMAGE_LAYOUT_GENERAL, frameWidth_, frameHeight_)) {
+                    if (overlay_->presentImage(slots_[newestSlot_].image, VK_IMAGE_LAYOUT_GENERAL,
+                                               frameWidth_, frameHeight_,
+                                               vk_->computeTimelineSemaphore(), preVal)) {
                         const auto now = std::chrono::steady_clock::now();
                         lastActualPresent_ = now;
                         const double initStep = producerPeriodMs * 0.5;
@@ -2004,7 +2154,7 @@ void FrameGenerator::run() {
             ++lsfgFrameIndex_;
         }
 
-        const int presented = renderCycle(slots_[newestSlot_], computeStart, arrivalTime, producerPeriodMs, producerJitterMs, false);
+        const int presented = renderCycle(slots_[newestSlot_], computeStart, arrivalTime, producerPeriodMs, producerJitterMs, false, 0);
         recordCycleStats(presented, producerPeriodMs, true);
     }
 
@@ -2017,7 +2167,8 @@ int FrameGenerator::renderCycle(const FrameSlot& newest,
                                 std::chrono::steady_clock::time_point arrivalTime,
                                 double framePeriodMs,
                                 double producerJitterMs,
-                                bool prepassAlreadySubmitted) {
+                                bool prepassAlreadySubmitted,
+                                uint64_t prepassTimelineVal) {
     using Clock = std::chrono::steady_clock;
     auto toDuration = [](double ms) {
         return std::chrono::microseconds(static_cast<int64_t>(ms * 1000.0));
@@ -2135,8 +2286,9 @@ int FrameGenerator::renderCycle(const FrameSlot& newest,
         FrameGenerator* self;
         bool keepOnExit = false;
         void wait() {
-            if (self->vk_ && self->vk_->isOneShotAsyncPending()) {
-                self->vk_->waitOneShotAsync();
+            if (self->vk_) {
+                if (self->vk_->isOneShotAsyncPending()) self->vk_->waitOneShotAsync();
+                if (self->vk_->isComputeAsyncPending()) self->vk_->waitComputeAsync();
             }
         }
         ~AsyncGuard() {
@@ -2149,33 +2301,30 @@ int FrameGenerator::renderCycle(const FrameSlot& newest,
     bool prepassInFlight = false;
     bool genInFlight = false;
     uint32_t pendingGenSlot = 0u;
+    uint64_t activePrepassTimelineVal = prepassAlreadySubmitted ? prepassTimelineVal : 0;
+    uint64_t pendingGenTimelineVal = 0;
     auto firstSubmitTime = computeStart;
     bool firstGenMeasured = false;
 
     const bool firstIsGen = (!steps[0].useNewest && !steps[0].usePrevious);
     if (firstIsGen) {
-        if (prepassAlreadySubmitted) {
-            asyncCompute.wait();
-        }
         const uint32_t firstSlot = (lastPresentedOutputSlot_ == 0) ? 1u : 0u;
-        if (lastPresentedOutputSlot_ == static_cast<int>(firstSlot)) {
-            overlay_->waitForIdle();
-            lastPresentedOutputSlot_ = -1;
-        }
-        VkCommandBuffer firstCmd = vk_->beginOneShotCommands(vk_->graphicsCommandPool());
+        overlay_->waitNextSlotIdle();
+        VkCommandBuffer firstCmd = vk_->beginComputeCommands();
         if (!prepassAlreadySubmitted) {
             lsfg_->recordPrepassOnly(firstCmd, fidx);
         }
         lsfg_->recordGeneratePass(firstCmd, fidx, steps[0].t, firstSlot);
         firstSubmitTime = Clock::now();
-        vk_->submitOneShotAsync(vk_->graphicsPresentQueue(), firstCmd);
+        pendingGenTimelineVal = vk_->submitComputeAsync(
+            firstCmd, prepassAlreadySubmitted ? activePrepassTimelineVal : 0);
         pendingGenSlot = firstSlot;
         genInFlight = true;
     } else if (!prepassAlreadySubmitted) {
-        VkCommandBuffer preCmd = vk_->beginOneShotCommands(vk_->graphicsCommandPool());
+        VkCommandBuffer preCmd = vk_->beginComputeCommands();
         lsfg_->recordPrepassOnly(preCmd, fidx);
         firstSubmitTime = Clock::now();
-        vk_->submitOneShotAsync(vk_->graphicsPresentQueue(), preCmd);
+        activePrepassTimelineVal = vk_->submitComputeAsync(preCmd);
         prepassInFlight = true;
     } else {
         prepassInFlight = true;
@@ -2202,9 +2351,7 @@ int FrameGenerator::renderCycle(const FrameSlot& newest,
         }
 
         if (isGen && genInFlight && !prefetchedValid_) {
-            const bool alreadyDone = vk_->pollOneShotAsyncComplete();
-            asyncCompute.wait();
-            genInFlight = false;
+            const bool alreadyDone = vk_->isTimelineComplete(pendingGenTimelineVal);
             if (!firstGenMeasured && k == 0) {
                 firstGenMeasured = true;
                 if (!alreadyDone) {
@@ -2226,22 +2373,31 @@ int FrameGenerator::renderCycle(const FrameSlot& newest,
                     firstPresentEmaMs_ = firstPresentEmaMs_ * 0.85 + 2.2 * 0.15;
                 }
             }
-        } else if (totalPresents == 1 && !prefetchedValid_ && prepassInFlight) {
-            asyncCompute.wait();
-            prepassInFlight = false;
         }
 
         bool ok = false;
         if (steps[k].useNewest) {
-            ok = overlay_->presentImage(newest.image, VK_IMAGE_LAYOUT_GENERAL, frameWidth_, frameHeight_);
-            if (ok) lastPresentedOutputSlot_ = -1;
+            const uint64_t waitVal = (prepassInFlight && !prefetchedValid_) ? activePrepassTimelineVal : 0;
+            ok = overlay_->presentImage(newest.image, VK_IMAGE_LAYOUT_GENERAL, frameWidth_, frameHeight_,
+                                        vk_->computeTimelineSemaphore(), waitVal);
+            if (ok) {
+                prepassInFlight = false;
+                lastPresentedOutputSlot_ = -1;
+            }
         } else if (steps[k].usePrevious) {
             const int prevSlot = (newestSlot_ == 0) ? 1 : 0;
-            ok = overlay_->presentImage(slots_[prevSlot].image, VK_IMAGE_LAYOUT_GENERAL, frameWidth_, frameHeight_);
-            if (ok) lastPresentedOutputSlot_ = -1;
+            const uint64_t waitVal = (prepassInFlight && !prefetchedValid_) ? activePrepassTimelineVal : 0;
+            ok = overlay_->presentImage(slots_[prevSlot].image, VK_IMAGE_LAYOUT_GENERAL, frameWidth_, frameHeight_,
+                                        vk_->computeTimelineSemaphore(), waitVal);
+            if (ok) {
+                prepassInFlight = false;
+                lastPresentedOutputSlot_ = -1;
+            }
         } else {
             const auto& gen = lsfg_->output(pendingGenSlot);
-            ok = overlay_->presentImage(gen.image, VK_IMAGE_LAYOUT_GENERAL, gen.width, gen.height);
+            ok = overlay_->presentImage(gen.image, VK_IMAGE_LAYOUT_GENERAL, gen.width, gen.height,
+                                        vk_->computeTimelineSemaphore(), pendingGenTimelineVal);
+            genInFlight = false;
             if (ok) lastPresentedOutputSlot_ = static_cast<int>(pendingGenSlot);
         }
 
@@ -2307,18 +2463,13 @@ int FrameGenerator::renderCycle(const FrameSlot& newest,
             }
 
             if (!steps[k + 1].useNewest && !steps[k + 1].usePrevious) {
-                if (prepassInFlight) {
-                    asyncCompute.wait();
-                    prepassInFlight = false;
-                }
                 const uint32_t nextSlot = (lastPresentedOutputSlot_ == 0) ? 1u : 0u;
-                if (lastPresentedOutputSlot_ == static_cast<int>(nextSlot)) {
-                    overlay_->waitForIdle();
-                    lastPresentedOutputSlot_ = -1;
-                }
-                VkCommandBuffer nextCmd = vk_->beginOneShotCommands(vk_->graphicsCommandPool());
+                overlay_->waitNextSlotIdle();
+                VkCommandBuffer nextCmd = vk_->beginComputeCommands();
                 lsfg_->recordGeneratePass(nextCmd, fidx, steps[k + 1].t, nextSlot);
-                vk_->submitOneShotAsync(vk_->graphicsPresentQueue(), nextCmd);
+                const uint64_t waitSemVal = prepassInFlight ? activePrepassTimelineVal : 0;
+                pendingGenTimelineVal = vk_->submitComputeAsync(nextCmd, waitSemVal);
+                prepassInFlight = false;
                 pendingGenSlot = nextSlot;
                 genInFlight = true;
             }

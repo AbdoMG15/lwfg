@@ -1,6 +1,8 @@
 #include "lfg/present/control_panel.hpp"
 #include "lfg/present/app_icon.hpp"
+#include "lfg/present/bitmap_font.hpp"
 #include "lfg/options.hpp"
+#include "lfg/utils/path_utils.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -9,110 +11,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <unistd.h>
+#include <xcb/randr.h>
+
+#ifndef LFG_VERSION_STRING
+#define LFG_VERSION_STRING "0.2.0"
+#endif
 
 namespace lfg::present {
 
 namespace {
-
-const char* kSniIntrospectionXml = R"XML(
-<node>
-  <interface name="org.kde.StatusNotifierItem">
-    <property name="Category" type="s" access="read"/>
-    <property name="Id" type="s" access="read"/>
-    <property name="Title" type="s" access="read"/>
-    <property name="Status" type="s" access="read"/>
-    <property name="WindowId" type="i" access="read"/>
-    <property name="IconName" type="s" access="read"/>
-    <property name="IconPixmap" type="a(iiay)" access="read"/>
-    <property name="OverlayIconName" type="s" access="read"/>
-    <property name="AttentionIconName" type="s" access="read"/>
-    <property name="ItemIsMenu" type="b" access="read"/>
-    <property name="Menu" type="o" access="read"/>
-    <property name="ToolTip" type="(sa(iiay)ss)" access="read"/>
-    <method name="ContextMenu">
-      <arg name="x" type="i" direction="in"/>
-      <arg name="y" type="i" direction="in"/>
-    </method>
-    <method name="Activate">
-      <arg name="x" type="i" direction="in"/>
-      <arg name="y" type="i" direction="in"/>
-    </method>
-    <method name="SecondaryActivate">
-      <arg name="x" type="i" direction="in"/>
-      <arg name="y" type="i" direction="in"/>
-    </method>
-    <method name="Scroll">
-      <arg name="delta" type="i" direction="in"/>
-      <arg name="orientation" type="s" direction="in"/>
-    </method>
-    <signal name="NewTitle"/>
-    <signal name="NewIcon"/>
-    <signal name="NewAttentionIcon"/>
-    <signal name="NewOverlayIcon"/>
-    <signal name="NewToolTip"/>
-    <signal name="NewStatus">
-      <arg name="status" type="s"/>
-    </signal>
-  </interface>
-</node>
-)XML";
-
-const char* kDbusMenuIntrospectionXml = R"XML(
-<node>
-  <interface name="com.canonical.dbusmenu">
-    <property name="Version" type="u" access="read"/>
-    <property name="TextDirection" type="s" access="read"/>
-    <property name="Status" type="s" access="read"/>
-    <property name="IconThemePath" type="as" access="read"/>
-    <method name="GetLayout">
-      <arg name="parentId" type="i" direction="in"/>
-      <arg name="recursionDepth" type="i" direction="in"/>
-      <arg name="propertyNames" type="as" direction="in"/>
-      <arg name="revision" type="u" direction="out"/>
-      <arg name="layout" type="(ia{sv}av)" direction="out"/>
-    </method>
-    <method name="GetGroupProperties">
-      <arg name="ids" type="ai" direction="in"/>
-      <arg name="propertyNames" type="as" direction="in"/>
-      <arg name="properties" type="a(ia{sv})" direction="out"/>
-    </method>
-    <method name="GetProperty">
-      <arg name="id" type="i" direction="in"/>
-      <arg name="name" type="s" direction="in"/>
-      <arg name="value" type="v" direction="out"/>
-    </method>
-    <method name="Event">
-      <arg name="id" type="i" direction="in"/>
-      <arg name="eventId" type="s" direction="in"/>
-      <arg name="data" type="v" direction="in"/>
-      <arg name="timestamp" type="u" direction="in"/>
-    </method>
-    <method name="EventGroup">
-      <arg name="events" type="a(isvu)" direction="in"/>
-      <arg name="idErrors" type="ai" direction="out"/>
-    </method>
-    <method name="AboutToShow">
-      <arg name="id" type="i" direction="in"/>
-      <arg name="needUpdate" type="b" direction="out"/>
-    </method>
-    <method name="AboutToShowGroup">
-      <arg name="ids" type="ai" direction="in"/>
-      <arg name="updatesNeeded" type="ai" direction="out"/>
-      <arg name="idErrors" type="ai" direction="out"/>
-    </method>
-    <signal name="ItemsPropertiesUpdated">
-      <arg name="updatedProps" type="a(ia{sv})"/>
-      <arg name="removedProps" type="a(ias)"/>
-    </signal>
-    <signal name="LayoutUpdated">
-      <arg name="revision" type="u"/>
-      <arg name="parent" type="i"/>
-    </signal>
-  </interface>
-</node>
-)XML";
 
 xcb_atom_t internAtom(xcb_connection_t* c, const char* name) {
     xcb_intern_atom_cookie_t cookie = xcb_intern_atom(c, 0, static_cast<uint16_t>(std::strlen(name)), name);
@@ -129,188 +37,6 @@ std::string toUpper(std::string s) {
     return s;
 }
 
-std::filesystem::path configFilePath() {
-    if (const char* home = std::getenv("HOME")) {
-        return std::filesystem::path(home) / ".config" / "lfg-linux" / "hotkey.conf";
-    }
-    return "/tmp/lfg-hotkey.conf";
-}
-
-const uint8_t* glyph5x7Full(char c) {
-    static const uint8_t kSpace[7] = {0x00,0x00,0x00,0x00,0x00,0x00,0x00};
-    static const uint8_t kDigits[10][7] = {
-        {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E}, // 0
-        {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E}, // 1
-        {0x0E,0x11,0x01,0x02,0x04,0x08,0x1F}, // 2
-        {0x1F,0x02,0x04,0x02,0x01,0x11,0x0E}, // 3
-        {0x02,0x06,0x0A,0x12,0x1F,0x02,0x02}, // 4
-        {0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E}, // 5
-        {0x06,0x08,0x10,0x1E,0x11,0x11,0x0E}, // 6
-        {0x1F,0x01,0x02,0x04,0x08,0x08,0x08}, // 7
-        {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E}, // 8
-        {0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C}, // 9
-    };
-    static const uint8_t kAlpha[26][7] = {
-        {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11}, // A
-        {0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E}, // B
-        {0x0E,0x11,0x10,0x10,0x10,0x11,0x0E}, // C
-        {0x1C,0x12,0x11,0x11,0x11,0x12,0x1C}, // D
-        {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F}, // E
-        {0x1F,0x10,0x10,0x1E,0x10,0x10,0x10}, // F
-        {0x0E,0x11,0x10,0x17,0x11,0x11,0x0F}, // G
-        {0x11,0x11,0x11,0x1F,0x11,0x11,0x11}, // H
-        {0x0E,0x04,0x04,0x04,0x04,0x04,0x0E}, // I
-        {0x07,0x02,0x02,0x02,0x12,0x12,0x0C}, // J
-        {0x11,0x12,0x14,0x18,0x14,0x12,0x11}, // K
-        {0x10,0x10,0x10,0x10,0x10,0x10,0x1F}, // L
-        {0x11,0x1B,0x15,0x15,0x11,0x11,0x11}, // M
-        {0x11,0x19,0x15,0x13,0x11,0x11,0x11}, // N
-        {0x0E,0x11,0x11,0x11,0x11,0x11,0x0E}, // O
-        {0x1E,0x11,0x11,0x1E,0x10,0x10,0x10}, // P
-        {0x0E,0x11,0x11,0x11,0x15,0x12,0x0D}, // Q
-        {0x1E,0x11,0x11,0x1E,0x14,0x12,0x11}, // R
-        {0x0E,0x11,0x10,0x0E,0x01,0x11,0x0E}, // S
-        {0x1F,0x04,0x04,0x04,0x04,0x04,0x04}, // T
-        {0x11,0x11,0x11,0x11,0x11,0x11,0x0E}, // U
-        {0x11,0x11,0x11,0x11,0x11,0x0A,0x04}, // V
-        {0x11,0x11,0x11,0x15,0x15,0x15,0x0A}, // W
-        {0x11,0x11,0x0A,0x04,0x0A,0x11,0x11}, // X
-        {0x11,0x11,0x0A,0x04,0x04,0x04,0x04}, // Y
-        {0x1F,0x01,0x02,0x04,0x08,0x10,0x1F}, // Z
-    };
-    static const uint8_t kLower[26][7] = {
-        {0x00,0x00,0x0E,0x01,0x0F,0x11,0x0F}, // a
-        {0x10,0x10,0x1E,0x11,0x11,0x11,0x1E}, // b
-        {0x00,0x00,0x0E,0x11,0x10,0x11,0x0E}, // c
-        {0x01,0x01,0x0F,0x11,0x11,0x11,0x0F}, // d
-        {0x00,0x00,0x0E,0x11,0x1F,0x10,0x0E}, // e
-        {0x06,0x08,0x1E,0x08,0x08,0x08,0x08}, // f
-        {0x00,0x0F,0x11,0x11,0x0F,0x01,0x0E}, // g
-        {0x10,0x10,0x1E,0x11,0x11,0x11,0x11}, // h
-        {0x04,0x00,0x0C,0x04,0x04,0x04,0x0E}, // i
-        {0x02,0x00,0x06,0x02,0x02,0x12,0x0C}, // j
-        {0x10,0x10,0x12,0x14,0x18,0x14,0x12}, // k
-        {0x0C,0x04,0x04,0x04,0x04,0x04,0x0E}, // l
-        {0x00,0x00,0x1A,0x15,0x15,0x15,0x15}, // m
-        {0x00,0x00,0x1E,0x11,0x11,0x11,0x11}, // n
-        {0x00,0x00,0x0E,0x11,0x11,0x11,0x0E}, // o
-        {0x00,0x1E,0x11,0x11,0x1E,0x10,0x10}, // p
-        {0x00,0x0F,0x11,0x11,0x0F,0x01,0x01}, // q
-        {0x00,0x00,0x16,0x19,0x10,0x10,0x10}, // r
-        {0x00,0x00,0x0F,0x10,0x0E,0x01,0x1E}, // s
-        {0x08,0x08,0x1E,0x08,0x08,0x09,0x06}, // t
-        {0x00,0x00,0x11,0x11,0x11,0x13,0x0D}, // u
-        {0x00,0x00,0x11,0x11,0x11,0x0A,0x04}, // v
-        {0x00,0x00,0x11,0x11,0x15,0x15,0x0A}, // w
-        {0x00,0x00,0x11,0x0A,0x04,0x0A,0x11}, // x
-        {0x00,0x11,0x11,0x11,0x0F,0x01,0x0E}, // y
-        {0x00,0x00,0x1F,0x02,0x04,0x08,0x1F}, // z
-    };
-    static const uint8_t kColon[7]  = {0x00,0x04,0x04,0x00,0x04,0x04,0x00};
-    static const uint8_t kDash[7]   = {0x00,0x00,0x00,0x1F,0x00,0x00,0x00};
-    static const uint8_t kPlus[7]   = {0x00,0x04,0x04,0x1F,0x04,0x04,0x00};
-    static const uint8_t kGt[7]     = {0x08,0x04,0x02,0x01,0x02,0x04,0x08};
-    static const uint8_t kLt[7]     = {0x02,0x04,0x08,0x10,0x08,0x04,0x02};
-    static const uint8_t kSlash[7]  = {0x01,0x02,0x02,0x04,0x08,0x08,0x10};
-    static const uint8_t kBSlash[7] = {0x10,0x08,0x08,0x04,0x02,0x02,0x01};
-    static const uint8_t kLParen[7] = {0x02,0x04,0x08,0x08,0x08,0x04,0x02};
-    static const uint8_t kRParen[7] = {0x08,0x04,0x02,0x02,0x02,0x04,0x08};
-    static const uint8_t kLBrack[7] = {0x0E,0x08,0x08,0x08,0x08,0x08,0x0E};
-    static const uint8_t kRBrack[7] = {0x0E,0x02,0x02,0x02,0x02,0x02,0x0E};
-    static const uint8_t kDot[7]    = {0x00,0x00,0x00,0x00,0x00,0x06,0x06};
-    static const uint8_t kPipe[7]   = {0x04,0x04,0x04,0x04,0x04,0x04,0x04};
-    static const uint8_t kUnder[7]  = {0x00,0x00,0x00,0x00,0x00,0x00,0x1F};
-    static const uint8_t kComma[7]   = {0x00,0x00,0x00,0x00,0x04,0x04,0x08};
-    static const uint8_t kBang[7]    = {0x04,0x04,0x04,0x04,0x04,0x00,0x04};
-    static const uint8_t kPercent[7] = {0x19,0x19,0x02,0x04,0x08,0x13,0x13};
-    static const uint8_t kTilde[7]   = {0x00,0x00,0x09,0x15,0x12,0x00,0x00};
-    static const uint8_t kEq[7]      = {0x00,0x00,0x1F,0x00,0x1F,0x00,0x00};
-    static const uint8_t kQuest[7]   = {0x0E,0x11,0x01,0x02,0x04,0x00,0x04};
-    static const uint8_t kQuote[7]   = {0x04,0x04,0x08,0x00,0x00,0x00,0x00};
-    static const uint8_t kDQuote[7]  = {0x0A,0x0A,0x14,0x00,0x00,0x00,0x00};
-
-    if (c >= '0' && c <= '9') return kDigits[c - '0'];
-    if (c >= 'A' && c <= 'Z') return kAlpha[c - 'A'];
-    if (c >= 'a' && c <= 'z') return kLower[c - 'a'];
-    switch (c) {
-        case ':': return kColon;
-        case '-': return kDash;
-        case '+': return kPlus;
-        case '>': return kGt;
-        case '<': return kLt;
-        case '/': return kSlash;
-        case '\\': return kBSlash;
-        case '(': return kLParen;
-        case ')': return kRParen;
-        case '[': return kLBrack;
-        case ']': return kRBrack;
-        case '.': return kDot;
-        case '|': return kPipe;
-        case '_': return kUnder;
-        case ',': return kComma;
-        case '!': return kBang;
-        case '%': return kPercent;
-        case '~': return kTilde;
-        case '=': return kEq;
-        case '?': return kQuest;
-        case '\'': return kQuote;
-        case '"': return kDQuote;
-        default:  return kSpace;
-    }
-}
-
-uint32_t lightenColor(uint32_t rgb, int delta) {
-    int r = std::clamp(static_cast<int>((rgb >> 16) & 0xFF) + delta, 0, 255);
-    int g = std::clamp(static_cast<int>((rgb >> 8) & 0xFF) + delta, 0, 255);
-    int b = std::clamp(static_cast<int>(rgb & 0xFF) + delta, 0, 255);
-    return (static_cast<uint32_t>(r) << 16) |
-           (static_cast<uint32_t>(g) << 8) |
-           static_cast<uint32_t>(b);
-}
-
-std::string fitTextToWidth(const std::string& s, int maxPx, int scale) {
-    int charW = 6 * scale;
-    if (charW <= 0 || maxPx <= 0) return {};
-    size_t maxChars = static_cast<size_t>(maxPx / charW);
-    if (s.size() <= maxChars) return s;
-    if (maxChars <= 2) return s.substr(0, maxChars);
-    return s.substr(0, maxChars - 2) + "..";
-}
-
-std::string trimWhitespace(std::string s) {
-    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
-    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
-    return s;
-}
-
-std::string sanitizePathInput(std::string s) {
-    auto nl = s.find_first_of("\r\n");
-    if (nl != std::string::npos) s.resize(nl);
-    s = trimWhitespace(s);
-    if (s.size() >= 2 && ((s.front() == '"' && s.back() == '"') ||
-                          (s.front() == '\'' && s.back() == '\''))) {
-        s = trimWhitespace(s.substr(1, s.size() - 2));
-    }
-    if (s.rfind("file://", 0) == 0) {
-        s = s.substr(7);
-        std::string decoded;
-        decoded.reserve(s.size());
-        for (size_t i = 0; i < s.size(); ++i) {
-            if (s[i] == '%' && i + 2 < s.size() &&
-                std::isxdigit(static_cast<unsigned char>(s[i + 1])) &&
-                std::isxdigit(static_cast<unsigned char>(s[i + 2]))) {
-                char hex[3] = {s[i + 1], s[i + 2], '\0'};
-                decoded.push_back(static_cast<char>(std::strtol(hex, nullptr, 16)));
-                i += 2;
-            } else {
-                decoded.push_back(s[i]);
-            }
-        }
-        s = trimWhitespace(decoded);
-    }
-    return s;
-}
-
 std::string runCommandReadLine(const std::string& cmd) {
     FILE* pipe = ::popen(cmd.c_str(), "r");
     if (!pipe) return {};
@@ -321,7 +47,7 @@ std::string runCommandReadLine(const std::string& cmd) {
     }
     int rc = ::pclose(pipe);
     if (rc != 0) return {};
-    return sanitizePathInput(out);
+    return lfg::utils::sanitizePathInput(out);
 }
 
 std::string readClipboardText() {
@@ -400,43 +126,169 @@ std::string openNativeLosslessDialog(bool chooseFolder, const std::string& curre
     return {};
 }
 
-void sniMethodCallTrampoline(GDBusConnection*, const gchar*, const gchar*, const gchar*,
-                             const gchar* methodName, GVariant* parameters,
-                             GDBusMethodInvocation* invocation, gpointer userData) {
-    static_cast<ControlPanel*>(userData)->onSniMethodCall(methodName, parameters, invocation);
-}
+struct PanelLayout {
+    int scale;
+    int fontScale;
+    int minW, minH;
+    int W, H;
+    int contentX, contentW, colGap;
+    int headerH, topGap;
+    int statusY, statusH;
+    int cardsTop, footerGap, footerH;
+    int leftX, leftW;
+    int rightX, rightW;
+    int cardHeaderH, cardPad;
+    int rowH, rowGap, mainCardH;
+    int setPad, setRowGap, setCardGap;
 
-GVariant* sniGetPropertyTrampoline(GDBusConnection*, const gchar*, const gchar*, const gchar*,
-                                   const gchar* propertyName, GError**, gpointer userData) {
-    return static_cast<ControlPanel*>(userData)->onSniGetProperty(propertyName);
-}
-
-void menuMethodCallTrampoline(GDBusConnection*, const gchar*, const gchar*, const gchar*,
-                              const gchar* methodName, GVariant* parameters,
-                              GDBusMethodInvocation* invocation, gpointer userData) {
-    static_cast<ControlPanel*>(userData)->onMenuMethodCall(methodName, parameters, invocation);
-}
-
-GVariant* menuGetPropertyTrampoline(GDBusConnection*, const gchar*, const gchar*, const gchar*,
-                                    const gchar* propertyName, GError**, gpointer userData) {
-    return static_cast<ControlPanel*>(userData)->onMenuGetProperty(propertyName);
-}
-
-const GDBusInterfaceVTable kSniVTable = {
-    sniMethodCallTrampoline,
-    sniGetPropertyTrampoline,
-    nullptr,
-    {nullptr}
+    int s(int v1, int v2, int v3) const {
+        if (scale <= 1) return v1;
+        if (scale == 2) return v2;
+        return v3;
+    }
 };
 
-const GDBusInterfaceVTable kMenuVTable = {
-    menuMethodCallTrampoline,
-    menuGetPropertyTrampoline,
-    nullptr,
-    {nullptr}
+PanelLayout computePanelLayout(int rawW, int rawH, int uiScale) {
+    PanelLayout l{};
+    l.scale = std::clamp(uiScale, 1, 3);
+    l.fontScale = l.scale;
+
+    l.colGap      = l.s(16, 18, 28);
+    l.leftW       = l.s(336, 450, 676);
+    l.rightW      = l.s(336, 450, 676);
+    l.contentW    = l.leftW + l.colGap + l.rightW; // 688 / 918 / 1380
+
+    l.headerH     = l.s(48, 60, 90);
+    l.topGap      = l.s(10, 12, 18);
+    l.statusY     = l.headerH + l.topGap;
+    l.statusH     = l.s(32, 40, 60);
+    const int cardsGap = l.s(12, 16, 24);
+    l.cardsTop    = l.statusY + l.statusH + cardsGap;
+
+    l.cardHeaderH = l.s(26, 34, 50);
+    l.cardPad     = l.s(14, 18, 26);
+    l.rowH        = l.s(30, 38, 56);
+    l.rowGap      = l.s(10, 12, 18);
+    l.mainCardH   = l.cardHeaderH + 2 * l.cardPad + 5 * l.rowH + 4 * l.rowGap; // 244 / 308 / 454
+
+    l.setPad      = l.s(12, 14, 20);
+    l.setRowGap   = l.s(10, 10, 16);
+    l.setCardGap  = l.s(12, 14, 22);
+    const int setTopH = l.cardHeaderH + 2 * l.setPad + 3 * l.rowH + 2 * l.setRowGap;
+    const int setBotH = l.cardHeaderH + 2 * l.setPad + 3 * l.rowH + 2 * l.setRowGap;
+    const int cardsBlockH = std::max(l.mainCardH, setTopH + l.setCardGap + setBotH);
+
+    l.footerGap   = l.s(12, 16, 24);
+    l.footerH     = l.s(26, 32, 48);
+    const int outerMarginX = l.s(20, 24, 32);
+
+    l.minW = l.contentW + 2 * outerMarginX;                         // 728 / 966 / 1444
+    l.minH = l.cardsTop + cardsBlockH + l.footerGap + l.footerH;    // 472 / 586 / 866
+    l.minH = std::max(l.minH, l.s(472, 586, 866));
+
+    l.W = std::max(l.minW, rawW);
+    l.H = std::max(l.minH, rawH);
+    l.contentX = std::max(outerMarginX, (l.W - l.contentW) / 2);
+    l.leftX = l.contentX;
+    l.rightX = l.leftX + l.leftW + l.colGap;
+    return l;
+}
+
+struct MonitorBounds {
+    int16_t x = 0;
+    int16_t y = 0;
+    int w = 1920;
+    int h = 1080;
 };
+
+MonitorBounds detectActiveMonitorBounds(xcb_connection_t* conn, xcb_screen_t* screen) {
+    MonitorBounds best{};
+    if (!screen) return best;
+    best.w = static_cast<int>(screen->width_in_pixels);
+    best.h = static_cast<int>(screen->height_in_pixels);
+
+    int16_t ptrX = -1, ptrY = -1;
+    bool havePtr = false;
+    {
+        xcb_generic_error_t* err = nullptr;
+        auto* qp = xcb_query_pointer_reply(conn, xcb_query_pointer(conn, screen->root), &err);
+        if (err) free(err);
+        if (qp) {
+            ptrX = qp->root_x;
+            ptrY = qp->root_y;
+            havePtr = true;
+            free(qp);
+        }
+    }
+
+    xcb_generic_error_t* resErr = nullptr;
+    auto* res = xcb_randr_get_screen_resources_current_reply(
+        conn, xcb_randr_get_screen_resources_current(conn, screen->root), &resErr);
+    if (resErr) free(resErr);
+    if (!res) return best;
+
+    int numCrtcs = xcb_randr_get_screen_resources_current_crtcs_length(res);
+    xcb_randr_crtc_t* crtcs = xcb_randr_get_screen_resources_current_crtcs(res);
+    MonitorBounds firstActive{};
+    bool haveFirst = false;
+
+    for (int i = 0; i < numCrtcs; ++i) {
+        xcb_generic_error_t* cErr = nullptr;
+        auto* ci = xcb_randr_get_crtc_info_reply(
+            conn, xcb_randr_get_crtc_info(conn, crtcs[i], XCB_CURRENT_TIME), &cErr);
+        if (cErr) free(cErr);
+        if (!ci) continue;
+        if (ci->width > 0 && ci->height > 0) {
+            MonitorBounds mb{ci->x, ci->y, static_cast<int>(ci->width), static_cast<int>(ci->height)};
+            if (!haveFirst) {
+                firstActive = mb;
+                haveFirst = true;
+            }
+            if (havePtr && ptrX >= mb.x && ptrX < mb.x + mb.w &&
+                ptrY >= mb.y && ptrY < mb.y + mb.h) {
+                free(ci);
+                free(res);
+                return mb;
+            }
+        }
+        free(ci);
+    }
+    free(res);
+    return haveFirst ? firstActive : best;
+}
 
 }  // namespace
+
+void ControlPanel::initScreenMetrics(int requestedWidth, int requestedHeight,
+                                     int16_t& outWinX, int16_t& outWinY) {
+    MonitorBounds mon = detectActiveMonitorBounds(conn_, screen_);
+    const int monW = std::max(640, mon.w);
+    const int monH = std::max(480, mon.h);
+
+    if (monH < 900 || monW < 960) {
+        uiScale_ = 1;
+    } else if (monH >= 1900 && monW >= 1450) {
+        uiScale_ = 3;
+    } else {
+        uiScale_ = 2;
+    }
+
+    const PanelLayout base = computePanelLayout(0, 0, uiScale_);
+    minWinW_ = static_cast<uint16_t>(base.minW);
+    minWinH_ = static_cast<uint16_t>(base.minH);
+
+    // Default initial window size fitted cleanly to active monitor resolution (~54% span)
+    const int fitW = std::max<int>(minWinW_ + 24, std::min<int>(std::max<int>(minWinW_, monW - 80), monW * 54 / 100));
+    const int fitH = std::max<int>(minWinH_ + 20, std::min<int>(std::max<int>(minWinH_, monH - 80), monH * 54 / 100));
+
+    int targetW = (requestedWidth > 0) ? requestedWidth : fitW;
+    int targetH = (requestedHeight > 0) ? requestedHeight : fitH;
+    winW_ = static_cast<uint16_t>(std::clamp<int>(targetW, minWinW_, std::max<int>(minWinW_, monW)));
+    winH_ = static_cast<uint16_t>(std::clamp<int>(targetH, minWinH_, std::max<int>(minWinH_, monH)));
+
+    outWinX = static_cast<int16_t>(mon.x + std::max(0, (monW - static_cast<int>(winW_)) / 2));
+    outWinY = static_cast<int16_t>(mon.y + std::max(0, (monH - static_cast<int>(winH_)) / 2));
+}
 
 ControlPanel::ControlPanel(int initialDisplay, int initialMultiplier, bool initialAdaptive, int initialTargetFps,
                            bool initialShowFps, const std::string& initialHotkey,
@@ -444,10 +296,10 @@ ControlPanel::ControlPanel(int initialDisplay, int initialMultiplier, bool initi
                            int initialWidth, int initialHeight,
                            int initialFlowScale, bool initialPerformanceMode,
                            const std::string& initialDllPath,
-                           bool initialVsync)
-    : winW_(static_cast<uint16_t>(std::clamp<int>(initialWidth, kMinWinW, 1920))),
-      winH_(static_cast<uint16_t>(std::clamp<int>(initialHeight, kMinWinH, 1440))),
-      displayIndex_(initialDisplay),
+                           bool initialVsync,
+                           bool initialMinimizeToTray,
+                           bool initialOpenAtStartup)
+    : displayIndex_(initialDisplay),
       multiplier_(std::clamp(initialMultiplier, 2, kMaxMultiplier)),
       adaptive_(initialAdaptive),
       targetFps_(initialTargetFps > 0 ? std::clamp(initialTargetFps, 30, kMaxTargetFps) : 120),
@@ -457,7 +309,9 @@ ControlPanel::ControlPanel(int initialDisplay, int initialMultiplier, bool initi
       dllEditBuffer_(initialDllPath),
       gpuLabel_(initialGpuLabel),
       showFps_(initialShowFps),
-      vsync_(initialVsync) {
+      vsync_(initialVsync),
+      minimizeToTray_(initialMinimizeToTray),
+      openAtStartup_(initialOpenAtStartup) {
     int screenNum = 0;
     conn_ = xcb_connect(nullptr, &screenNum);
     if (!conn_ || xcb_connection_has_error(conn_)) {
@@ -470,6 +324,10 @@ ControlPanel::ControlPanel(int initialDisplay, int initialMultiplier, bool initi
     for (int i = 0; i < screenNum; ++i) xcb_screen_next(&iter);
     screen_ = iter.data;
 
+    int16_t winX = 60;
+    int16_t winY = 60;
+    initScreenMetrics(initialWidth, initialHeight, winX, winY);
+
     window_ = xcb_generate_id(conn_);
     uint32_t mask = XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK;
     uint32_t values[] = {
@@ -479,7 +337,7 @@ ControlPanel::ControlPanel(int initialDisplay, int initialMultiplier, bool initi
             XCB_EVENT_MASK_PROPERTY_CHANGE | XCB_EVENT_MASK_POINTER_MOTION | XCB_EVENT_MASK_LEAVE_WINDOW
     };
     xcb_create_window(conn_, XCB_COPY_FROM_PARENT, window_, screen_->root,
-                      60, 60, winW_, winH_, 0, XCB_WINDOW_CLASS_INPUT_OUTPUT,
+                      winX, winY, winW_, winH_, 0, XCB_WINDOW_CLASS_INPUT_OUTPUT,
                       screen_->root_visual, mask, values);
 
     const char* title = "LWFG";
@@ -531,10 +389,10 @@ ControlPanel::ControlPanel(int initialDisplay, int initialMultiplier, bool initi
         uint32_t winGravity;
     } hints{};
     hints.flags = (1u << 4) | (1u << 8); // PMinSize | PBaseSize
-    hints.minWidth = kMinWinW;
-    hints.minHeight = kMinWinH;
-    hints.baseWidth = 460;
-    hints.baseHeight = 480;
+    hints.minWidth = minWinW_;
+    hints.minHeight = minWinH_;
+    hints.baseWidth = winW_;
+    hints.baseHeight = winH_;
     xcb_change_property(conn_, XCB_PROP_MODE_REPLACE, window_, XCB_ATOM_WM_NORMAL_HINTS,
                         XCB_ATOM_WM_SIZE_HINTS, 32, sizeof(hints) / 4, &hints);
 
@@ -560,15 +418,25 @@ ControlPanel::ControlPanel(int initialDisplay, int initialMultiplier, bool initi
     toggleMods_ = XCB_MOD_MASK_1;             // Alt
     hotkeyLabel_ = "ALT+F9";
 
-    loadHotkeyConfig();
     if (!initialHotkey.empty()) {
         applyHotkeyString(initialHotkey);
-        saveHotkeyConfig();
     }
 
     setupGlobalHotkeys(screen_->root);
     rebuildButtons();
-    initSystemTray();
+
+    TrayState initTray{};
+    initTray.windowVisible = true;
+    initTray.generating = generating_;
+    initTray.adaptive = adaptive_;
+    initTray.multiplier = multiplier_;
+    initTray.targetFps = targetFps_;
+    initTray.capFps = capFps_;
+    initTray.outFps = outFps_;
+    initTray.hotkeyLabel = hotkeyLabel_;
+    initTray.windowId = static_cast<int32_t>(window_);
+    tray_ = std::make_unique<SystemTray>(initTray);
+    globalShortcuts_ = std::make_unique<GlobalShortcutsPortal>(hotkeyLabel_);
 
     xcb_map_window(conn_, window_);
     windowVisible_ = true;
@@ -576,7 +444,8 @@ ControlPanel::ControlPanel(int initialDisplay, int initialMultiplier, bool initi
 }
 
 ControlPanel::~ControlPanel() {
-    teardownSystemTray();
+    globalShortcuts_.reset();
+    tray_.reset();
     if (conn_) {
         if (screen_) xcb_ungrab_key(conn_, XCB_GRAB_ANY, screen_->root, XCB_MOD_MASK_ANY);
         if (backbuf_) xcb_free_pixmap(conn_, backbuf_);
@@ -584,6 +453,21 @@ ControlPanel::~ControlPanel() {
         if (window_) xcb_destroy_window(conn_, window_);
         xcb_disconnect(conn_);
     }
+}
+
+void ControlPanel::syncTrayState(bool emitSignals) {
+    if (!tray_) return;
+    TrayState ts{};
+    ts.windowVisible = windowVisible_;
+    ts.generating = generating_;
+    ts.adaptive = adaptive_;
+    ts.multiplier = multiplier_;
+    ts.targetFps = targetFps_;
+    ts.capFps = capFps_;
+    ts.outFps = outFps_;
+    ts.hotkeyLabel = hotkeyLabel_;
+    ts.windowId = static_cast<int32_t>(window_);
+    tray_->updateState(ts, emitSignals);
 }
 
 void ControlPanel::recreateBackbuffer() {
@@ -597,293 +481,6 @@ void ControlPanel::recreateBackbuffer() {
     xcb_create_pixmap(conn_, screen_->root_depth, backbuf_, window_, winW_, winH_);
     backbufW_ = winW_;
     backbufH_ = winH_;
-}
-
-void ControlPanel::initSystemTray() {
-    GError* err = nullptr;
-    dbusConn_ = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &err);
-    if (!dbusConn_) {
-        if (err) g_error_free(err);
-        return;
-    }
-
-    sniNodeInfo_ = g_dbus_node_info_new_for_xml(kSniIntrospectionXml, &err);
-    if (err) { g_error_free(err); err = nullptr; }
-
-    menuNodeInfo_ = g_dbus_node_info_new_for_xml(kDbusMenuIntrospectionXml, &err);
-    if (err) { g_error_free(err); err = nullptr; }
-
-    if (sniNodeInfo_ && sniNodeInfo_->interfaces && sniNodeInfo_->interfaces[0]) {
-        sniRegId_ = g_dbus_connection_register_object(
-            dbusConn_, "/StatusNotifierItem", sniNodeInfo_->interfaces[0],
-            &kSniVTable, this, nullptr, nullptr);
-    }
-
-    if (menuNodeInfo_ && menuNodeInfo_->interfaces && menuNodeInfo_->interfaces[0]) {
-        menuRegId_ = g_dbus_connection_register_object(
-            dbusConn_, "/MenuBar", menuNodeInfo_->interfaces[0],
-            &kMenuVTable, this, nullptr, nullptr);
-    }
-
-    sniBusName_ = "org.kde.StatusNotifierItem-" + std::to_string(::getpid()) + "-1";
-    GVariant* reqRes = g_dbus_connection_call_sync(
-        dbusConn_, "org.freedesktop.DBus", "/org/freedesktop/DBus",
-        "org.freedesktop.DBus", "RequestName",
-        g_variant_new("(su)", sniBusName_.c_str(), 0u),
-        G_VARIANT_TYPE("(u)"), G_DBUS_CALL_FLAGS_NONE, 200, nullptr, nullptr);
-    if (reqRes) g_variant_unref(reqRes);
-
-    registerWithTrayWatcher();
-
-    watcherSubId_ = g_dbus_connection_signal_subscribe(
-        dbusConn_, "org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged",
-        "/org/freedesktop/DBus", "org.kde.StatusNotifierWatcher",
-        G_DBUS_SIGNAL_FLAGS_NONE,
-        [](GDBusConnection*, const gchar*, const gchar*, const gchar*, const gchar*,
-           GVariant* params, gpointer userData) {
-            const gchar* name = nullptr;
-            const gchar* oldOwner = nullptr;
-            const gchar* newOwner = nullptr;
-            g_variant_get(params, "(&s&s&s)", &name, &oldOwner, &newOwner);
-            if (newOwner && newOwner[0] != '\0') {
-                static_cast<ControlPanel*>(userData)->registerWithTrayWatcher();
-            }
-        },
-        this, nullptr);
-}
-
-void ControlPanel::registerWithTrayWatcher() {
-    if (!dbusConn_ || sniBusName_.empty()) return;
-    for (const char* watcher : {"org.kde.StatusNotifierWatcher", "org.freedesktop.StatusNotifierWatcher"}) {
-        GVariant* res = g_dbus_connection_call_sync(
-            dbusConn_, watcher, "/StatusNotifierWatcher",
-            watcher, "RegisterStatusNotifierItem",
-            g_variant_new("(s)", sniBusName_.c_str()),
-            nullptr, G_DBUS_CALL_FLAGS_NONE, 200, nullptr, nullptr);
-        if (res) g_variant_unref(res);
-    }
-}
-
-void ControlPanel::teardownSystemTray() {
-    if (dbusConn_) {
-        if (watcherSubId_) g_dbus_connection_signal_unsubscribe(dbusConn_, watcherSubId_);
-        if (sniRegId_) g_dbus_connection_unregister_object(dbusConn_, sniRegId_);
-        if (menuRegId_) g_dbus_connection_unregister_object(dbusConn_, menuRegId_);
-        if (!sniBusName_.empty()) {
-            GVariant* rel = g_dbus_connection_call_sync(
-                dbusConn_, "org.freedesktop.DBus", "/org/freedesktop/DBus",
-                "org.freedesktop.DBus", "ReleaseName",
-                g_variant_new("(s)", sniBusName_.c_str()),
-                G_VARIANT_TYPE("(u)"), G_DBUS_CALL_FLAGS_NONE, 100, nullptr, nullptr);
-            if (rel) g_variant_unref(rel);
-        }
-        g_object_unref(dbusConn_);
-        dbusConn_ = nullptr;
-    }
-    if (sniNodeInfo_) {
-        g_dbus_node_info_unref(sniNodeInfo_);
-        sniNodeInfo_ = nullptr;
-    }
-    if (menuNodeInfo_) {
-        g_dbus_node_info_unref(menuNodeInfo_);
-        menuNodeInfo_ = nullptr;
-    }
-}
-
-void ControlPanel::emitTraySignals() {
-    if (!dbusConn_) return;
-    menuRevision_++;
-    g_dbus_connection_emit_signal(dbusConn_, nullptr, "/StatusNotifierItem",
-                                  "org.kde.StatusNotifierItem", "NewToolTip", nullptr, nullptr);
-    g_dbus_connection_emit_signal(dbusConn_, nullptr, "/StatusNotifierItem",
-                                  "org.kde.StatusNotifierItem", "NewTitle", nullptr, nullptr);
-    g_dbus_connection_emit_signal(dbusConn_, nullptr, "/StatusNotifierItem",
-                                  "org.kde.StatusNotifierItem", "NewIcon", nullptr, nullptr);
-    g_dbus_connection_emit_signal(dbusConn_, nullptr, "/StatusNotifierItem",
-                                  "org.kde.StatusNotifierItem", "NewStatus",
-                                  g_variant_new("(s)", "Active"), nullptr);
-    g_dbus_connection_emit_signal(dbusConn_, nullptr, "/MenuBar",
-                                  "com.canonical.dbusmenu", "LayoutUpdated",
-                                  g_variant_new("(ui)", menuRevision_, 0), nullptr);
-}
-
-void ControlPanel::onSniMethodCall(const char* method, GVariant*, GDBusMethodInvocation* invocation) {
-    if (std::strcmp(method, "Activate") == 0) {
-        toggleTrayWindow();
-        g_dbus_method_invocation_return_value(invocation, nullptr);
-    } else if (std::strcmp(method, "SecondaryActivate") == 0) {
-        pendingTrayAction_ = ControlAction::Toggle;
-        g_dbus_method_invocation_return_value(invocation, nullptr);
-    } else if (std::strcmp(method, "ContextMenu") == 0) {
-        toggleTrayWindow();
-        g_dbus_method_invocation_return_value(invocation, nullptr);
-    } else if (std::strcmp(method, "Scroll") == 0) {
-        g_dbus_method_invocation_return_value(invocation, nullptr);
-    } else {
-        g_dbus_method_invocation_return_value(invocation, nullptr);
-    }
-}
-
-GVariant* ControlPanel::onSniGetProperty(const char* prop) {
-    auto buildDuckPixmapArray = []() -> GVariant* {
-        GVariantBuilder pixmaps;
-        g_variant_builder_init(&pixmaps, G_VARIANT_TYPE("a(iiay)"));
-        std::vector<uint8_t> bytes(kAppIconWidth * kAppIconHeight * 4);
-        for (size_t i = 0; i < kAppIconWidth * kAppIconHeight; ++i) {
-            uint32_t argb = kAppIconArgb[i];
-            bytes[i * 4 + 0] = static_cast<uint8_t>((argb >> 24) & 0xFF); // A
-            bytes[i * 4 + 1] = static_cast<uint8_t>((argb >> 16) & 0xFF); // R
-            bytes[i * 4 + 2] = static_cast<uint8_t>((argb >> 8) & 0xFF);  // G
-            bytes[i * 4 + 3] = static_cast<uint8_t>(argb & 0xFF);         // B
-        }
-        GVariant* byteArray = g_variant_new_fixed_array(
-            G_VARIANT_TYPE_BYTE, bytes.data(), bytes.size(), sizeof(uint8_t));
-        g_variant_builder_add(&pixmaps, "(ii@ay)",
-                              static_cast<gint32>(kAppIconWidth),
-                              static_cast<gint32>(kAppIconHeight),
-                              byteArray);
-        return g_variant_builder_end(&pixmaps);
-    };
-
-    if (std::strcmp(prop, "Category") == 0) return g_variant_new_string("ApplicationStatus");
-    if (std::strcmp(prop, "Id") == 0)       return g_variant_new_string("lfg-linux");
-    if (std::strcmp(prop, "Title") == 0) {
-        if (generating_) {
-            std::string t = "LWFG: " + std::to_string(capFps_) + " -> " + std::to_string(outFps_) + " FPS";
-            return g_variant_new_string(t.c_str());
-        }
-        return g_variant_new_string("LWFG");
-    }
-    if (std::strcmp(prop, "Status") == 0)          return g_variant_new_string("Active");
-    if (std::strcmp(prop, "WindowId") == 0)        return g_variant_new_int32(static_cast<int32_t>(window_));
-    if (std::strcmp(prop, "IconName") == 0)        return g_variant_new_string("lfg-linux");
-    if (std::strcmp(prop, "IconPixmap") == 0)      return buildDuckPixmapArray();
-    if (std::strcmp(prop, "OverlayIconName") == 0) return g_variant_new_string(generating_ ? "media-playback-start" : "");
-    if (std::strcmp(prop, "AttentionIconName") == 0) return g_variant_new_string("lfg-linux");
-    if (std::strcmp(prop, "ItemIsMenu") == 0)      return g_variant_new_boolean(FALSE);
-    if (std::strcmp(prop, "Menu") == 0)            return g_variant_new_object_path("/MenuBar");
-    if (std::strcmp(prop, "ToolTip") == 0) {
-        std::string modeDesc = adaptive_
-            ? ("Adaptive (" + std::to_string(targetFps_) + " FPS)")
-            : (std::to_string(multiplier_) + "X");
-        std::string sub = generating_
-            ? ("Active [" + modeDesc + "] | " +
-               std::to_string(capFps_) + " -> " + std::to_string(outFps_) +
-               " | Shortcut: " + hotkeyLabel_)
-            : ("Stopped [" + modeDesc + "] | Shortcut: " + hotkeyLabel_ + " | Click icon to Show/Hide");
-        return g_variant_new("(s@a(iiay)ss)", "lfg-linux", buildDuckPixmapArray(),
-                             "LWFG", sub.c_str());
-    }
-    return nullptr;
-}
-
-GVariant* ControlPanel::buildMenuLayoutVariant() const {
-    auto makeItem = [](int32_t id, const char* label, bool separator = false) -> GVariant* {
-        GVariantBuilder props;
-        g_variant_builder_init(&props, G_VARIANT_TYPE("a{sv}"));
-        if (separator) {
-            g_variant_builder_add(&props, "{sv}", "type", g_variant_new_string("separator"));
-        } else {
-            g_variant_builder_add(&props, "{sv}", "label", g_variant_new_string(label));
-            g_variant_builder_add(&props, "{sv}", "enabled", g_variant_new_boolean(TRUE));
-            g_variant_builder_add(&props, "{sv}", "visible", g_variant_new_boolean(TRUE));
-        }
-        GVariantBuilder children;
-        g_variant_builder_init(&children, G_VARIANT_TYPE("av"));
-        return g_variant_new("(ia{sv}av)", id, &props, &children);
-    };
-
-    GVariantBuilder rootProps;
-    g_variant_builder_init(&rootProps, G_VARIANT_TYPE("a{sv}"));
-    g_variant_builder_add(&rootProps, "{sv}", "children-display", g_variant_new_string("submenu"));
-
-    GVariantBuilder children;
-    g_variant_builder_init(&children, G_VARIANT_TYPE("av"));
-
-    std::string showHideText = windowVisible_ ? "Hide Control Panel to Tray" : "Show Control Panel";
-    std::string toggleText = (generating_ ? "Stop Frame Generation (" : "Start Frame Generation (") + hotkeyLabel_ + ")";
-    std::string modeName = adaptive_ ? ("Adaptive " + std::to_string(targetFps_) + " FPS")
-                                     : (std::to_string(multiplier_) + "X");
-    std::string modeText = "Switch Mode (Current: " + modeName + ")";
-
-    g_variant_builder_add(&children, "v", makeItem(1, showHideText.c_str()));
-    g_variant_builder_add(&children, "v", makeItem(2, toggleText.c_str()));
-    g_variant_builder_add(&children, "v", makeItem(3, modeText.c_str()));
-    g_variant_builder_add(&children, "v", makeItem(4, "Select Target Window"));
-    g_variant_builder_add(&children, "v", makeItem(5, "", true));
-    g_variant_builder_add(&children, "v", makeItem(6, "Quit LWFG"));
-
-    return g_variant_new("(ia{sv}av)", 0, &rootProps, &children);
-}
-
-void ControlPanel::onMenuMethodCall(const char* method, GVariant* parameters, GDBusMethodInvocation* invocation) {
-    if (std::strcmp(method, "GetLayout") == 0) {
-        GVariant* layout = buildMenuLayoutVariant();
-        g_dbus_method_invocation_return_value(invocation, g_variant_new("(u@*)", menuRevision_, layout));
-    } else if (std::strcmp(method, "GetGroupProperties") == 0) {
-        GVariantBuilder b;
-        g_variant_builder_init(&b, G_VARIANT_TYPE("a(ia{sv})"));
-        g_dbus_method_invocation_return_value(invocation, g_variant_new("(a(ia{sv}))", &b));
-    } else if (std::strcmp(method, "GetProperty") == 0) {
-        g_dbus_method_invocation_return_value(invocation, g_variant_new("(v)", g_variant_new_string("")));
-    } else if (std::strcmp(method, "Event") == 0) {
-        gint32 id = 0;
-        const gchar* eventId = nullptr;
-        GVariant* data = nullptr;
-        guint32 timestamp = 0;
-        g_variant_get(parameters, "(i&svu)", &id, &eventId, &data, &timestamp);
-        if (data) g_variant_unref(data);
-
-        if (eventId && std::strcmp(eventId, "clicked") == 0) {
-            if (id == 1)      toggleTrayWindow();
-            else if (id == 2) pendingTrayAction_ = ControlAction::Toggle;
-            else if (id == 3) pendingTrayAction_ = ControlAction::CycleMode;
-            else if (id == 4) { showFromTray(); pendingTrayAction_ = ControlAction::SelectWindow; }
-            else if (id == 6) pendingTrayAction_ = ControlAction::Quit;
-        }
-        g_dbus_method_invocation_return_value(invocation, nullptr);
-    } else if (std::strcmp(method, "EventGroup") == 0) {
-        GVariantIter* iter = nullptr;
-        g_variant_get(parameters, "(a(isvu))", &iter);
-        gint32 id = 0;
-        const gchar* eventId = nullptr;
-        GVariant* data = nullptr;
-        guint32 timestamp = 0;
-        while (g_variant_iter_loop(iter, "(i&svu)", &id, &eventId, &data, &timestamp)) {
-            if (eventId && std::strcmp(eventId, "clicked") == 0) {
-                if (id == 1)      toggleTrayWindow();
-                else if (id == 2) pendingTrayAction_ = ControlAction::Toggle;
-                else if (id == 3) pendingTrayAction_ = ControlAction::CycleMode;
-                else if (id == 4) { showFromTray(); pendingTrayAction_ = ControlAction::SelectWindow; }
-                else if (id == 6) pendingTrayAction_ = ControlAction::Quit;
-            }
-        }
-        if (iter) g_variant_iter_free(iter);
-        GVariantBuilder errIds;
-        g_variant_builder_init(&errIds, G_VARIANT_TYPE("ai"));
-        g_dbus_method_invocation_return_value(invocation, g_variant_new("(ai)", &errIds));
-    } else if (std::strcmp(method, "AboutToShow") == 0) {
-        g_dbus_method_invocation_return_value(invocation, g_variant_new("(b)", FALSE));
-    } else if (std::strcmp(method, "AboutToShowGroup") == 0) {
-        GVariantBuilder b1, b2;
-        g_variant_builder_init(&b1, G_VARIANT_TYPE("ai"));
-        g_variant_builder_init(&b2, G_VARIANT_TYPE("ai"));
-        g_dbus_method_invocation_return_value(invocation, g_variant_new("(aiai)", &b1, &b2));
-    } else {
-        g_dbus_method_invocation_return_value(invocation, nullptr);
-    }
-}
-
-GVariant* ControlPanel::onMenuGetProperty(const char* prop) {
-    if (std::strcmp(prop, "Version") == 0)       return g_variant_new_uint32(3);
-    if (std::strcmp(prop, "TextDirection") == 0) return g_variant_new_string("ltr");
-    if (std::strcmp(prop, "Status") == 0)        return g_variant_new_string("normal");
-    if (std::strcmp(prop, "IconThemePath") == 0) {
-        GVariantBuilder b;
-        g_variant_builder_init(&b, G_VARIANT_TYPE("as"));
-        return g_variant_new("as", &b);
-    }
-    return nullptr;
 }
 
 void ControlPanel::setSkipTaskbar(bool skip) {
@@ -973,13 +570,14 @@ void ControlPanel::showFromTray() {
     xcb_configure_window(conn_, window_, XCB_CONFIG_WINDOW_STACK_MODE, &stackMode);
     draw();
     xcb_flush(conn_);
-    emitTraySignals();
+    syncTrayState(true);
 }
 
 void ControlPanel::hideToTray() {
     if (!conn_ || !window_) return;
     hoverIndex_ = -1;
     draggingFlowSlider_ = false;
+    flowSliderDirty_ = false;
     windowVisible_ = false;
     setSkipTaskbar(true);
     xcb_unmap_window(conn_, window_);
@@ -998,7 +596,7 @@ void ControlPanel::hideToTray() {
         xcb_delete_property(conn_, window_, wmStateAtom_);
     }
     xcb_flush(conn_);
-    emitTraySignals();
+    syncTrayState(true);
     std::fprintf(stderr, "[lfg] Control Panel minimized to System Tray (hidden from screen and taskbar)\n");
 }
 
@@ -1035,7 +633,7 @@ bool ControlPanel::isWindowMinimizedByWM() const {
 }
 
 void ControlPanel::toggleTrayWindow() {
-    if (windowVisible_) hideToTray();
+    if (windowVisible_ && !isWindowMinimizedByWM()) hideToTray();
     else showFromTray();
 }
 
@@ -1166,45 +764,6 @@ void ControlPanel::applyHotkeyString(const std::string& spec) {
     }
 }
 
-void ControlPanel::loadHotkeyConfig() {
-    std::ifstream in(configFilePath());
-    if (!in.is_open()) return;
-    unsigned int kc = 0;
-    unsigned int mods = 0;
-    std::string label;
-    if (in >> kc >> mods >> label && kc > 0 && !label.empty()) {
-        toggleKeycode_ = static_cast<xcb_keycode_t>(kc);
-        toggleMods_ = static_cast<uint16_t>(mods);
-        hotkeyLabel_ = label;
-    }
-}
-
-void ControlPanel::saveHotkeyConfig() const {
-    auto path = configFilePath();
-    std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
-    auto stagingPath = path;
-    stagingPath += ".staging.tmp";
-    {
-        std::ofstream out(stagingPath, std::ios::trunc);
-        if (!out.is_open()) return;
-        out << static_cast<unsigned int>(toggleKeycode_) << " "
-            << static_cast<unsigned int>(toggleMods_) << " "
-            << hotkeyLabel_ << "\n";
-        out.flush();
-        if (out.fail()) {
-            out.close();
-            std::filesystem::remove(stagingPath, ec);
-            return;
-        }
-    }
-    std::filesystem::rename(stagingPath, path, ec);
-    if (ec) {
-        std::filesystem::copy_file(stagingPath, path, std::filesystem::copy_options::overwrite_existing, ec);
-        std::filesystem::remove(stagingPath, ec);
-    }
-}
-
 void ControlPanel::setupGlobalHotkeys(xcb_window_t root) {
     if (!conn_ || !screen_) return;
     xcb_ungrab_key(conn_, XCB_GRAB_ANY, root, XCB_MOD_MASK_ANY);
@@ -1230,309 +789,384 @@ void ControlPanel::setupGlobalHotkeys(xcb_window_t root) {
 
 void ControlPanel::rebuildButtons() {
     buttons_.clear();
+    cards_.clear();
+    rowLabels_.clear();
+    flowSliderW_ = 0;
+    flowSliderH_ = 0;
+    spinRowY_ = 0;
+    spinRowH_ = 0;
 
-    const int W = std::max<int>(kMinWinW, winW_);
-    const int H = std::max<int>(kMinWinH, winH_);
-    const int padX = std::clamp(W / 22, 12, 36);
-    const int contentW = std::max(200, W - 2 * padX);
-    const int gapX = std::clamp(W / 55, 6, 14);
+    const PanelLayout l = computePanelLayout(winW_, winH_, uiScale_);
+    const int contentX = l.contentX;
+    const int headerH = l.headerH;
 
-    const int headerH = std::clamp(H / 11, 36, 54);
-    const int topGap = std::clamp(H / 65, 6, 12);
-    const int tabY = headerH + topGap;
-    const int tabH = std::clamp(H / 14, 28, 38);
-    const int statusY = tabY + tabH + topGap;
-    const int statusH = std::clamp(H / 10, 40, 64);
+    // Top Header Bar (Fixed-size controls): [Icon + LWFG]  [MAIN] [SETTINGS]   ...   [START (ALT+F9)]
+    const int tabsX = contentX + l.s(104, 140, 210);
+    const int tabH = l.s(28, 36, 54);
+    const int tabY = (headerH - tabH) / 2;
+    const int wTabMain = l.s(72, 86, 128);
+    const int wTabSet = l.s(104, 162, 240);
+    const int tabGap = l.s(8, 10, 14);
 
-    const int footerH = std::clamp(H / 16, 24, 36);
-    const int rowsTop = statusY + statusH + topGap;
-    const int rowsBottom = H - footerH - std::max(6, topGap / 2);
-    const int availH = std::max(160, rowsBottom - rowsTop);
+    const int wStartBtn = l.s(166, 224, 336);
+    const int startBtnH = l.s(30, 38, 56);
+    const int startX = contentX + l.contentW - wStartBtn;
+    const int startY = (headerH - startBtnH) / 2;
 
-    const int gapY = std::clamp(availH / 32, 6, 14);
-    const int rowH = std::clamp((availH - 5 * gapY) / 6, 26, 68);
-
-    auto rowY = [&](int idx) -> int16_t {
-        return static_cast<int16_t>(rowsTop + idx * (rowH + gapY));
-    };
-
-    // Top Navigation Tabs: [ MAIN CONTROLS ]  [ SETTINGS ]
-    int wTabMain = (contentW - gapX) / 2;
-    int wTabSet = contentW - gapX - wTabMain;
-    std::string mainTabLabel = (wTabMain >= 170) ? "MAIN CONTROLS" : "MAIN";
-    std::string setTabLabel = !lsfgActive_
-        ? ((wTabSet >= 170) ? "SETTINGS (!)" : "SETTINGS!")
-        : "SETTINGS";
-    uint32_t setTabBg = settingsTab_ ? 0x0F766Eu : (!lsfgActive_ ? 0x3D1E20u : 0x101C20u);
-    uint32_t setTabBorder = settingsTab_ ? 0x2DD4BFu : (!lsfgActive_ ? 0xF85149u : 0x223B42u);
-
-    buttons_.push_back({static_cast<int16_t>(padX), static_cast<int16_t>(tabY),
+    buttons_.push_back({static_cast<int16_t>(tabsX), static_cast<int16_t>(tabY),
                         static_cast<uint16_t>(wTabMain), static_cast<uint16_t>(tabH),
-                        mainTabLabel,
-                        !settingsTab_ ? 0x0F766Eu : 0x101C20u,
-                        !settingsTab_ ? 0x2DD4BFu : 0x223B42u,
+                        "MAIN",
+                        !settingsTab_ ? 0x0F766Eu : 0x15252Au,
+                        !settingsTab_ ? 0x2DD4BFu : 0x243D45u,
                         ControlAction::SwitchTabMain, !settingsTab_,
-                        "MAIN TAB: FRAME GENERATION CONTROLS, MULTIPLIER, FLOW SCALE, AND GPU"});
+                        "MAIN FRAME GENERATION & DISPLAY CONTROLS",
+                        ButtonStyle::Tab});
 
-    buttons_.push_back({static_cast<int16_t>(padX + wTabMain + gapX), static_cast<int16_t>(tabY),
+    std::string setTabLabel = !lsfgActive_ ? "SETTINGS (!)" : "SETTINGS";
+    uint32_t setTabBg = settingsTab_ ? 0x0F766Eu : (!lsfgActive_ ? 0x3D1E20u : 0x15252Au);
+    uint32_t setTabBorder = settingsTab_ ? 0x2DD4BFu : (!lsfgActive_ ? 0xF85149u : 0x243D45u);
+    buttons_.push_back({static_cast<int16_t>(tabsX + wTabMain + tabGap), static_cast<int16_t>(tabY),
                         static_cast<uint16_t>(wTabSet), static_cast<uint16_t>(tabH),
-                        setTabLabel,
-                        setTabBg, setTabBorder,
+                        setTabLabel, setTabBg, setTabBorder,
                         ControlAction::SwitchTabSettings, settingsTab_,
-                        "SETTINGS TAB: CHANGE SHORTCUT KEY AND LOSSLESS SCALING FILES LOCATION"});
+                        "WINDOW MINIMIZE, HOTKEY, AND LOSSLESS.DLL SETTINGS",
+                        ButtonStyle::Tab});
 
-    if (settingsTab_) {
-        flowSliderW_ = 0;
-        flowSliderH_ = 0;
-
-        // Settings Row 0: Change Shortcut Key Button
-        int16_t y0 = rowY(0);
-        std::string bindLabel = waitingForHotkey_
-            ? "PRESS NEW SHORTCUT KEY... (ESC CANCEL)"
-            : ("CHANGE SHORTCUT KEY: " + hotkeyLabel_);
-        uint32_t bindColor = waitingForHotkey_ ? 0xC26200u : 0x15252Au;
-        uint32_t bindBorder = waitingForHotkey_ ? 0xFFA133u : 0x14B8A6u;
-        buttons_.push_back({static_cast<int16_t>(padX), y0,
-                            static_cast<uint16_t>(contentW), static_cast<uint16_t>(rowH),
-                            bindLabel, bindColor, bindBorder, ControlAction::RebindHotkey, waitingForHotkey_,
-                            "CLICK THEN PRESS ANY KEY COMBINATION TO CHANGE START/STOP SHORTCUT"});
-
-        // Settings Row 1: Right side has [ AUTO-DETECT STEAM ] button; Left side is drawn as Status Card in draw()
-        int16_t y1 = rowY(1);
-        int wStatusCard = (contentW - gapX) * 58 / 100;
-        int wAutoBtn = contentW - gapX - wStatusCard;
-        std::string autoLabel = (wAutoBtn >= 170) ? "AUTO-DETECT STEAM" : "AUTO-DETECT";
-        buttons_.push_back({static_cast<int16_t>(padX + wStatusCard + gapX), y1,
-                            static_cast<uint16_t>(wAutoBtn), static_cast<uint16_t>(rowH),
-                            autoLabel, 0x0F766Eu, 0x2DD4BFu, ControlAction::AutoDetectDllPath, false,
-                            "AUTOMATICALLY SEARCH STEAM LIBRARIES FOR LOSSLESS SCALING FILES"});
-
-        // Settings Row 2: Interactive Lossless Scaling File Location Box (Click to Type / Edit Path)
-        int16_t y2 = rowY(2);
-        uint32_t pathBg = editingDllPath_ ? 0x070E10u : 0x0E191Du;
-        uint32_t pathBorder = editingDllPath_ ? 0xFF8200u : (lsfgActive_ ? 0x14B8A6u : 0xF85149u);
-        buttons_.push_back({static_cast<int16_t>(padX), y2,
-                            static_cast<uint16_t>(contentW), static_cast<uint16_t>(rowH),
-                            dllPath_, pathBg, pathBorder, ControlAction::EditDllPath, editingDllPath_,
-                            "CLICK TO TYPE LOSSLESS SCALING LOCATION MANUALLY (ENTER TO APPLY, ESC CANCEL)"});
-
-        // Settings Row 3: [ BROWSE FOLDER... ] + [ BROWSE FILE (DLL)... ]
-        int16_t y3 = rowY(3);
-        int wHalf1 = (contentW - gapX) / 2;
-        int wHalf2 = contentW - gapX - wHalf1;
-        std::string browseDirLabel = (wHalf1 >= 180) ? "BROWSE FOLDER..." : "BROWSE DIR";
-        std::string browseFileLabel = (wHalf2 >= 180) ? "BROWSE FILE (DLL)..." : "BROWSE DLL";
-        buttons_.push_back({static_cast<int16_t>(padX), y3,
-                            static_cast<uint16_t>(wHalf1), static_cast<uint16_t>(rowH),
-                            browseDirLabel, 0x15252Au, 0x14B8A6u, ControlAction::BrowseDllFolder, false,
-                            "SELECT THE LOSSLESS SCALING FOLDER MANUALLY USING FILE DIALOG"});
-        buttons_.push_back({static_cast<int16_t>(padX + wHalf1 + gapX), y3,
-                            static_cast<uint16_t>(wHalf2), static_cast<uint16_t>(rowH),
-                            browseFileLabel, 0x15252Au, 0x14B8A6u, ControlAction::BrowseDllFile, false,
-                            "SELECT LOSSLESS.DLL MANUALLY USING FILE DIALOG"});
-
-        // Settings Row 4: [ PASTE PATH (CTRL+V) ] + [ APPLY MANUAL PATH ]
-        int16_t y4 = rowY(4);
-        std::string pasteLabel = (wHalf1 >= 180) ? "PASTE PATH (CTRL+V)" : "PASTE PATH";
-        std::string applyLabel = (wHalf2 >= 180) ? "APPLY MANUAL PATH" : "APPLY PATH";
-        uint32_t applyBg = editingDllPath_ ? 0xC26200u : 0x0F766Eu;
-        uint32_t applyBorder = editingDllPath_ ? 0xFFA133u : 0x2DD4BFu;
-        buttons_.push_back({static_cast<int16_t>(padX), y4,
-                            static_cast<uint16_t>(wHalf1), static_cast<uint16_t>(rowH),
-                            pasteLabel, 0x182A30u, 0x2A4750u, ControlAction::PasteDllPath, false,
-                            "PASTE LOSSLESS SCALING PATH FROM CLIPBOARD AND LOAD IT"});
-        buttons_.push_back({static_cast<int16_t>(padX + wHalf1 + gapX), y4,
-                            static_cast<uint16_t>(wHalf2), static_cast<uint16_t>(rowH),
-                            applyLabel, applyBg, applyBorder, ControlAction::ApplyDllPath, editingDllPath_,
-                            "APPLY AND VERIFY THE MANUAL LOSSLESS SCALING LOCATION ABOVE"});
-
-        // Settings Row 5: [ < BACK TO MAIN CONTROLS ]
-        int16_t y5 = rowY(5);
-        buttons_.push_back({static_cast<int16_t>(padX), y5,
-                            static_cast<uint16_t>(contentW), static_cast<uint16_t>(rowH),
-                            "< BACK TO MAIN CONTROLS", 0x182A30u, 0x2A4750u, ControlAction::SwitchTabMain, false,
-                            "RETURN TO THE MAIN FRAME GENERATION CONTROLS TAB"});
-        return;
-    }
-
-    // MAIN TAB:
-    // Row 0: Full-width Primary Start/Stop Button (Shortcut rebind is in SETTINGS tab)
-    int16_t y0 = rowY(0);
     std::string startStopLabel = (generating_ ? "STOP (" : "START (") + hotkeyLabel_ + ")";
     uint32_t startStopColor = generating_ ? 0xC2410Cu : 0x0F766Eu;
     uint32_t startStopBorder = generating_ ? 0xFF8200u : 0x2DD4BFu;
-    buttons_.push_back({static_cast<int16_t>(padX), y0,
-                        static_cast<uint16_t>(contentW), static_cast<uint16_t>(rowH),
+    buttons_.push_back({static_cast<int16_t>(startX), static_cast<int16_t>(startY),
+                        static_cast<uint16_t>(wStartBtn), static_cast<uint16_t>(startBtnH),
                         startStopLabel, startStopColor, startStopBorder, ControlAction::Toggle, true,
-                        "START OR STOP STREAMING ON ACTIVE TOP WINDOW (" + hotkeyLabel_ + ")"});
+                        "START OR STOP FRAME GENERATION (" + hotkeyLabel_ + ")",
+                        ButtonStyle::Primary});
 
-    // Row 1: Direct Mode Selector ([2X] [3X] [4X] [ADAPTIVE]) + Target FPS Controls ([-] [TGT:N] [+])
-    int16_t y1 = rowY(1);
-    int segGap = std::max(3, gapX / 2);
-    int modeGroupW = (contentW - gapX) * 56 / 100;
-    int tgtGroupW = contentW - gapX - modeGroupW;
+    if (settingsTab_) {
+        const int cardW = l.contentW;
+        const int innerW = cardW - 2 * l.cardPad;
+        const int setPad = l.setPad;
+        const int setRowH = l.rowH;
+        const int setGapY = l.setRowGap;
+        const int topCardH = l.cardHeaderH + 2 * setPad + 3 * setRowH + 2 * setGapY;
+        const int botCardY = l.cardsTop + topCardH + l.setCardGap;
+        const int botCardH = l.cardHeaderH + 2 * setPad + 3 * setRowH + 2 * setGapY;
 
-    int w2x = (modeGroupW - 3 * segGap) * 20 / 100;
-    int w3x = w2x;
-    int w4x = w2x;
-    int wAdp = modeGroupW - 3 * segGap - w2x - w3x - w4x;
+        cards_.push_back({static_cast<int16_t>(contentX), static_cast<int16_t>(l.cardsTop),
+                          static_cast<uint16_t>(cardW), static_cast<uint16_t>(topCardH),
+                          "WINDOW & SHORTCUTS"});
+        cards_.push_back({static_cast<int16_t>(contentX), static_cast<int16_t>(botCardY),
+                          static_cast<uint16_t>(cardW), static_cast<uint16_t>(botCardH),
+                          "LOSSLESS SCALING FILES"});
 
-    bool is2x = (!adaptive_ && multiplier_ == 2);
-    bool is3x = (!adaptive_ && multiplier_ == 3);
-    bool is4x = (!adaptive_ && multiplier_ == 4);
-    bool isAdp = adaptive_;
+        const int lblX = contentX + l.cardPad;
+        const int rightEdge = contentX + cardW - l.cardPad;
+        const int lblW = l.s(240, 280, 420);
 
-    buttons_.push_back({static_cast<int16_t>(padX), y1,
-                        static_cast<uint16_t>(w2x), static_cast<uint16_t>(rowH),
-                        "2X",
-                        is2x ? 0x0F766Eu : 0x15252Au,
-                        is2x ? 0x2DD4BFu : 0x223B42u,
-                        ControlAction::SetMode2X, is2x,
-                        "FIXED 2X MODE: GENERATE 1 INTERMEDIATE FRAME PER CAPTURED FRAME"});
+        // Top Card Row 0: MINIMIZE BUTTON switch
+        const int16_t sy0 = static_cast<int16_t>(l.cardsTop + l.cardHeaderH + setPad);
+        rowLabels_.push_back({static_cast<int16_t>(lblX), sy0,
+                              static_cast<uint16_t>(lblW), static_cast<uint16_t>(setRowH),
+                              "MINIMIZE BUTTON"});
+        const int minBtnW = l.s(118, 152, 226);
+        buttons_.push_back({static_cast<int16_t>(rightEdge - minBtnW), sy0,
+                            static_cast<uint16_t>(minBtnW), static_cast<uint16_t>(setRowH),
+                            minimizeToTray_ ? "TRAY" : "TASKBAR",
+                            minimizeToTray_ ? 0x123338u : 0x111E23u,
+                            minimizeToTray_ ? 0x2DD4BFu : 0x264049u,
+                            ControlAction::ToggleMinimizeToTray, minimizeToTray_,
+                            minimizeToTray_
+                                ? "MINIMIZE TO SYSTEM TRAY: HIDES WINDOW TO TRAY (CLICK TO SWITCH TO TASKBAR)"
+                                : "MINIMIZE TO TASKBAR: KEEPS WINDOW IN TASKBAR (CLICK TO SWITCH TO TRAY)",
+                            ButtonStyle::ToggleSwitch});
 
-    buttons_.push_back({static_cast<int16_t>(padX + w2x + segGap), y1,
-                        static_cast<uint16_t>(w3x), static_cast<uint16_t>(rowH),
-                        "3X",
-                        is3x ? 0x0E7490u : 0x15252Au,
-                        is3x ? 0x38BDF8u : 0x223B42u,
-                        ControlAction::SetMode3X, is3x,
-                        "FIXED 3X MODE: GENERATE 2 INTERMEDIATE FRAMES PER CAPTURED FRAME"});
+        // Top Card Row 1: OPEN WITH STARTUP toggle switch
+        const int16_t sy1 = static_cast<int16_t>(sy0 + setRowH + setGapY);
+        const int startupSwW = l.s(94, 124, 186);
+        rowLabels_.push_back({static_cast<int16_t>(lblX), sy1,
+                              static_cast<uint16_t>(lblW), static_cast<uint16_t>(setRowH),
+                              "OPEN WITH STARTUP"});
+        buttons_.push_back({static_cast<int16_t>(rightEdge - startupSwW), sy1,
+                            static_cast<uint16_t>(startupSwW), static_cast<uint16_t>(setRowH),
+                            openAtStartup_ ? "ON" : "OFF",
+                            openAtStartup_ ? 0x123338u : 0x111E23u,
+                            openAtStartup_ ? 0x2DD4BFu : 0x264049u,
+                            ControlAction::ToggleOpenAtStartup, openAtStartup_,
+                            "START LWFG AUTOMATICALLY WHEN YOU LOG IN",
+                            ButtonStyle::ToggleSwitch});
 
-    buttons_.push_back({static_cast<int16_t>(padX + w2x + w3x + 2 * segGap), y1,
-                        static_cast<uint16_t>(w4x), static_cast<uint16_t>(rowH),
-                        "4X",
-                        is4x ? 0xC26200u : 0x15252Au,
-                        is4x ? 0xFFA133u : 0x223B42u,
-                        ControlAction::SetMode4X, is4x,
-                        "FIXED 4X MODE: GENERATE 3 INTERMEDIATE FRAMES PER CAPTURED FRAME"});
+        // Top Card Row 2: START / STOP KEY button
+        const int16_t sy2 = static_cast<int16_t>(sy1 + setRowH + setGapY);
+        rowLabels_.push_back({static_cast<int16_t>(lblX), sy2,
+                              static_cast<uint16_t>(lblW), static_cast<uint16_t>(setRowH),
+                              "START / STOP KEY"});
+        const int hkBtnW = l.s(180, 312, 468);
+        std::string bindLabel = waitingForHotkey_
+            ? "PRESS KEY... (ESC CANCEL)"
+            : hotkeyLabel_;
+        buttons_.push_back({static_cast<int16_t>(rightEdge - hkBtnW), sy2,
+                            static_cast<uint16_t>(hkBtnW), static_cast<uint16_t>(setRowH),
+                            bindLabel,
+                            waitingForHotkey_ ? 0xC26200u : 0x15252Au,
+                            waitingForHotkey_ ? 0xFFA133u : 0x14B8A6u,
+                            ControlAction::RebindHotkey, waitingForHotkey_,
+                            "CLICK THEN PRESS ANY KEY COMBINATION TO CHANGE START/STOP SHORTCUT",
+                            ButtonStyle::Standard});
 
-    std::string adpLabel = (wAdp >= 96) ? "ADAPTIVE" : "ADAPT";
-    buttons_.push_back({static_cast<int16_t>(padX + w2x + w3x + w4x + 3 * segGap), y1,
-                        static_cast<uint16_t>(wAdp), static_cast<uint16_t>(rowH),
-                        adpLabel,
-                        isAdp ? 0xC26200u : 0x15252Au,
-                        isAdp ? 0xFFA133u : 0x223B42u,
-                        ControlAction::SetModeAdaptive, isAdp,
-                        "ADAPTIVE MODE: DYNAMICALLY PACE MULTIPLIER TO REACH TARGET FPS"});
+        // Bottom Card: Status + Auto-Detect, Path Box, 4x Fixed Action Buttons
+        const int16_t by0 = static_cast<int16_t>(botCardY + l.cardHeaderH + setPad);
+        const int autoBtnW = l.s(166, 236, 354);
+        rowLabels_.push_back({static_cast<int16_t>(lblX), by0,
+                              static_cast<uint16_t>(innerW - autoBtnW - l.s(12, 16, 24)), static_cast<uint16_t>(setRowH),
+                              lsfgActive_ ? "STATUS: FOUND (LSFG 3.1)" : "STATUS: NOT FOUND"});
+        buttons_.push_back({static_cast<int16_t>(rightEdge - autoBtnW), by0,
+                            static_cast<uint16_t>(autoBtnW), static_cast<uint16_t>(setRowH),
+                            "AUTO-DETECT STEAM", 0x0F766Eu, 0x2DD4BFu,
+                            ControlAction::AutoDetectDllPath, false,
+                            "AUTOMATICALLY SEARCH STEAM LIBRARIES FOR LOSSLESS SCALING FILES",
+                            ButtonStyle::Standard});
 
-    int tgtX = padX + modeGroupW + gapX;
-    int wMinus = std::clamp(tgtGroupW * 22 / 100, 26, 48);
-    int wPlus = wMinus;
-    int wTgt = std::max(44, tgtGroupW - 2 * segGap - wMinus - wPlus);
-    uint32_t tgtBg = isAdp ? 0x134E4Au : 0x15252Au;
-    uint32_t tgtBorder = isAdp ? 0x2DD4BFu : 0x223B42u;
+        const int16_t by1 = static_cast<int16_t>(by0 + setRowH + setGapY);
+        uint32_t pathBg = editingDllPath_ ? 0x070E10u : 0x0A1417u;
+        uint32_t pathBorder = editingDllPath_ ? 0xFF8200u : (lsfgActive_ ? 0x14B8A6u : 0xF85149u);
+        buttons_.push_back({static_cast<int16_t>(lblX), by1,
+                            static_cast<uint16_t>(innerW), static_cast<uint16_t>(setRowH),
+                            dllPath_, pathBg, pathBorder, ControlAction::EditDllPath, editingDllPath_,
+                            "CLICK TO TYPE LOSSLESS SCALING LOCATION MANUALLY (ENTER APPLY, ESC CANCEL)",
+                            ButtonStyle::PathBox});
 
-    buttons_.push_back({static_cast<int16_t>(tgtX), y1,
-                        static_cast<uint16_t>(wMinus), static_cast<uint16_t>(rowH),
-                        "-", tgtBg, tgtBorder, ControlAction::TargetFpsDown, isAdp,
-                        "DECREASE ADAPTIVE TARGET FPS (10 BELOW 240, 20 ABOVE; OR SCROLL)"});
+        const int16_t by2 = static_cast<int16_t>(by1 + setRowH + setGapY);
+        const int bGap = l.s(9, 12, 18);
+        const int bW = (innerW - 3 * bGap) / 4;
+        const int bWLast = innerW - 3 * (bW + bGap);
+        uint32_t applyBg = editingDllPath_ ? 0xC26200u : 0x0F766Eu;
+        uint32_t applyBorder = editingDllPath_ ? 0xFFA133u : 0x2DD4BFu;
 
-    std::string tgtLabel = (wTgt >= 110)
-        ? ("TARGET: " + std::to_string(targetFps_))
-        : ("TGT:" + std::to_string(targetFps_));
-    buttons_.push_back({static_cast<int16_t>(tgtX + wMinus + segGap), y1,
-                        static_cast<uint16_t>(wTgt), static_cast<uint16_t>(rowH),
-                        tgtLabel, tgtBg, tgtBorder, ControlAction::CycleTargetFps, isAdp,
-                        "CLICK TO CYCLE TARGET FPS PRESETS (60 / 120 / 144 / 240 / 360 / 500 / 1000)"});
-
-    buttons_.push_back({static_cast<int16_t>(tgtX + wMinus + segGap + wTgt + segGap), y1,
-                        static_cast<uint16_t>(wPlus), static_cast<uint16_t>(rowH),
-                        "+", tgtBg, tgtBorder, ControlAction::TargetFpsUp, isAdp,
-                        "INCREASE ADAPTIVE TARGET FPS (10 BELOW 240, 20 ABOVE; OR SCROLL)"});
-
-    // Row 2: Flow Scale Slider ([-] [ ==== FLOW SCALE: 75% ==== ] [+])
-    int16_t y2 = rowY(2);
-    int wFlowBtn = std::clamp(contentW * 11 / 100, 28, 52);
-    int wFlowSlider = std::max(100, contentW - 2 * segGap - 2 * wFlowBtn);
-    flowSliderX_ = static_cast<int16_t>(padX + wFlowBtn + segGap);
-    flowSliderY_ = y2;
-    flowSliderW_ = static_cast<uint16_t>(wFlowSlider);
-    flowSliderH_ = static_cast<uint16_t>(rowH);
-
-    buttons_.push_back({static_cast<int16_t>(padX), y2,
-                        static_cast<uint16_t>(wFlowBtn), static_cast<uint16_t>(rowH),
-                        "-", 0x15252Au, 0x14B8A6u, ControlAction::FlowScaleDown, false,
-                        "LOWER OPTICAL FLOW RESOLUTION SCALE BY 5% FOR HIGHER PERFORMANCE"});
-
-    std::string flowLabel = (wFlowSlider >= 190)
-        ? ("FLOW SCALE: " + std::to_string(flowScale_) + "%")
-        : ("FLOW: " + std::to_string(flowScale_) + "%");
-    buttons_.push_back({flowSliderX_, y2,
-                        flowSliderW_, flowSliderH_,
-                        flowLabel, 0x0E191Du, 0x14B8A6u, ControlAction::FlowScaleChanged, true,
-                        "DRAG OR SCROLL TO ADJUST OPTICAL FLOW SCALE (25% FASTEST - 100% SHARPEST)"});
-
-    buttons_.push_back({static_cast<int16_t>(padX + wFlowBtn + segGap + wFlowSlider + segGap), y2,
-                        static_cast<uint16_t>(wFlowBtn), static_cast<uint16_t>(rowH),
-                        "+", 0x15252Au, 0x14B8A6u, ControlAction::FlowScaleUp, false,
-                        "RAISE OPTICAL FLOW RESOLUTION SCALE BY 5% FOR HIGHER PRECISION"});
-
-    // Row 3: Select Target Window + LSFG Performance Mode Toggle
-    int16_t y3 = rowY(3);
-    int wSelWin = (contentW - gapX) * 55 / 100;
-    int wPerf = contentW - gapX - wSelWin;
-    std::string selWinLabel = (wSelWin >= 240) ? "SELECT TARGET WINDOW" : "SELECT WINDOW";
-    buttons_.push_back({static_cast<int16_t>(padX), y3,
-                        static_cast<uint16_t>(wSelWin), static_cast<uint16_t>(rowH),
-                        selWinLabel, 0x182A30u, 0x2A4750u, ControlAction::SelectWindow, false,
-                        "OPEN WINDOW PICKER TO MANUALLY CHOOSE TARGET WINDOW"});
-
-    std::string perfLabel = (wPerf >= 180)
-        ? (performanceMode_ ? "PERF MODE: ON" : "PERF MODE: OFF")
-        : (performanceMode_ ? "PERF: ON" : "PERF: OFF");
-    uint32_t perfBg = performanceMode_ ? 0xC26200u : 0x182A30u;
-    uint32_t perfBorder = performanceMode_ ? 0xFFA133u : 0x2A4750u;
-    buttons_.push_back({static_cast<int16_t>(padX + wSelWin + gapX), y3,
-                        static_cast<uint16_t>(wPerf), static_cast<uint16_t>(rowH),
-                        perfLabel, perfBg, perfBorder, ControlAction::TogglePerformanceMode, performanceMode_,
-                        "TOGGLE LOSSLESS SCALING LSFG PERFORMANCE MODE (LIGHTER SHADER NETWORK)"});
-
-    // Row 4: GPU Selector
-    int16_t y4 = rowY(4);
-    std::string gpuBtnLabel = "GPU: " + gpuLabel_;
-    bool isNvidia = (gpuLabel_.find("NVIDIA") != std::string::npos);
-    uint32_t gpuColor = isNvidia ? 0x0F766Eu : 0x134E5Eu;
-    uint32_t gpuBorder = isNvidia ? 0x2DD4BFu : 0x14B8A6u;
-    buttons_.push_back({static_cast<int16_t>(padX), y4,
-                        static_cast<uint16_t>(contentW), static_cast<uint16_t>(rowH),
-                        gpuBtnLabel, gpuColor, gpuBorder, ControlAction::CycleGpu, false,
-                        "CLICK TO SWITCH VULKAN COMPUTE / RENDER GPU DEVICE"});
-
-    // Row 5: Monitor + VSync + FPS HUD
-    int16_t y5 = rowY(5);
-    int wMon = (contentW - 2 * gapX) * 36 / 100;
-    int wVsync = (contentW - 2 * gapX) * 32 / 100;
-    int wFps = contentW - 2 * gapX - wMon - wVsync;
-
-    std::string dispLabel = (wMon >= 165) ? "MONITOR: AUTO" : "DISP: AUTO";
-    if (displayIndex_ >= 0) {
-        dispLabel = (wMon >= 175)
-            ? ("MONITOR: DISP " + std::to_string(displayIndex_))
-            : ("DISP: " + std::to_string(displayIndex_));
+        buttons_.push_back({static_cast<int16_t>(lblX), by2,
+                            static_cast<uint16_t>(bW), static_cast<uint16_t>(setRowH),
+                            "BROWSE FOLDER...", 0x15252Au, 0x14B8A6u, ControlAction::BrowseDllFolder, false,
+                            "SELECT THE LOSSLESS SCALING FOLDER USING FILE DIALOG", ButtonStyle::Standard});
+        buttons_.push_back({static_cast<int16_t>(lblX + bW + bGap), by2,
+                            static_cast<uint16_t>(bW), static_cast<uint16_t>(setRowH),
+                            "BROWSE DLL...", 0x15252Au, 0x14B8A6u, ControlAction::BrowseDllFile, false,
+                            "SELECT LOSSLESS.DLL USING FILE DIALOG", ButtonStyle::Standard});
+        buttons_.push_back({static_cast<int16_t>(lblX + 2 * (bW + bGap)), by2,
+                            static_cast<uint16_t>(bW), static_cast<uint16_t>(setRowH),
+                            "PASTE PATH", 0x182A30u, 0x2A4750u, ControlAction::PasteDllPath, false,
+                            "PASTE LOSSLESS SCALING PATH FROM CLIPBOARD", ButtonStyle::Standard});
+        buttons_.push_back({static_cast<int16_t>(lblX + 3 * (bW + bGap)), by2,
+                            static_cast<uint16_t>(bWLast), static_cast<uint16_t>(setRowH),
+                            "APPLY PATH", applyBg, applyBorder, ControlAction::ApplyDllPath, editingDllPath_,
+                            "APPLY AND VERIFY THE MANUAL LOSSLESS SCALING LOCATION", ButtonStyle::Standard});
+        return;
     }
-    buttons_.push_back({static_cast<int16_t>(padX), y5,
-                        static_cast<uint16_t>(wMon), static_cast<uint16_t>(rowH),
-                        dispLabel, 0x182A30u, 0x2A4750u, ControlAction::CycleDisplay, false,
-                        "SELECT TARGET MONITOR FOR OVERLAY PRESENTATION"});
 
-    std::string vsyncLabel = vsync_ ? "VSYNC: ON" : "VSYNC: OFF";
-    uint32_t vsyncBg = vsync_ ? 0x0F766Eu : 0x182A30u;
-    uint32_t vsyncBorder = vsync_ ? 0x2DD4BFu : 0x2A4750u;
-    buttons_.push_back({static_cast<int16_t>(padX + wMon + gapX), y5,
-                        static_cast<uint16_t>(wVsync), static_cast<uint16_t>(rowH),
-                        vsyncLabel, vsyncBg, vsyncBorder, ControlAction::ToggleVsync, vsync_,
-                        vsync_ ? "VSYNC ON (FIFO): LOCKS FPS TO MONITOR HZ (CLICK TO UNCAP FPS)"
-                               : "VSYNC OFF (IMMEDIATE): UNCAPS FPS ABOVE MONITOR HZ (CLICK FOR VSYNC)"});
+    // --- MAIN TAB: Fixed-Size 2-Column Section Cards scaled to screen ---
+    cards_.push_back({static_cast<int16_t>(l.leftX), static_cast<int16_t>(l.cardsTop),
+                      static_cast<uint16_t>(l.leftW), static_cast<uint16_t>(l.mainCardH),
+                      "FRAME GENERATION"});
+    cards_.push_back({static_cast<int16_t>(l.rightX), static_cast<int16_t>(l.cardsTop),
+                      static_cast<uint16_t>(l.rightW), static_cast<uint16_t>(l.mainCardH),
+                      "DISPLAY & CAPTURE"});
 
-    std::string fpsLabel = (wFps >= 145)
-        ? (showFps_ ? "FPS HUD: ON" : "FPS HUD: OFF")
-        : (showFps_ ? "HUD: ON" : "HUD: OFF");
-    uint32_t fpsBg = showFps_ ? 0x0F766Eu : 0x182A30u;
-    uint32_t fpsBorder = showFps_ ? 0x2DD4BFu : 0x2A4750u;
-    buttons_.push_back({static_cast<int16_t>(padX + wMon + wVsync + 2 * gapX), y5,
-                        static_cast<uint16_t>(wFps), static_cast<uint16_t>(rowH),
-                        fpsLabel, fpsBg, fpsBorder, ControlAction::ToggleFps, showFps_,
-                        "TOGGLE ON-SCREEN FPS COUNTER OVERLAY"});
+    auto cardRowY = [&](int idx) -> int16_t {
+        return static_cast<int16_t>(l.cardsTop + l.cardHeaderH + l.cardPad + idx * (l.rowH + l.rowGap));
+    };
+
+    const int lLblX = l.leftX + l.cardPad;
+    const int lRightEdge = l.leftX + l.leftW - l.cardPad;
+    const int lLblW = l.s(124, 200, 300);
+
+    // Left Row 0: MODE ([ FIXED ] + [ ADAPTIVE ])
+    const int16_t ly0 = cardRowY(0);
+    rowLabels_.push_back({static_cast<int16_t>(lLblX), ly0,
+                          static_cast<uint16_t>(lLblW), static_cast<uint16_t>(l.rowH), "MODE"});
+    const int wFixed = l.s(78, 92, 138);
+    const int wAdapt = l.s(86, 128, 192);
+    const int modeGap = l.s(6, 8, 12);
+    const int modeX = lRightEdge - (wFixed + modeGap + wAdapt);
+    buttons_.push_back({static_cast<int16_t>(modeX), ly0,
+                        static_cast<uint16_t>(wFixed), static_cast<uint16_t>(l.rowH),
+                        "FIXED",
+                        !adaptive_ ? 0x0F766Eu : 0x15252Au,
+                        !adaptive_ ? 0x2DD4BFu : 0x223B42u,
+                        ControlAction::SetModeFixed, !adaptive_,
+                        "FIXED MULTIPLIER FRAME GENERATION (2X .. 20X)",
+                        ButtonStyle::Standard});
+    buttons_.push_back({static_cast<int16_t>(modeX + wFixed + modeGap), ly0,
+                        static_cast<uint16_t>(wAdapt), static_cast<uint16_t>(l.rowH),
+                        "ADAPTIVE",
+                        adaptive_ ? 0xC26200u : 0x15252Au,
+                        adaptive_ ? 0xFFA133u : 0x223B42u,
+                        ControlAction::SetModeAdaptive, adaptive_,
+                        "ADAPTIVE MODE: DYNAMICALLY PACE MULTIPLIER TO TARGET FPS",
+                        ButtonStyle::Standard});
+
+    // Left Row 1: Unified Raising Spinbox
+    const int16_t ly1 = cardRowY(1);
+    spinRowY_ = ly1;
+    spinRowH_ = static_cast<uint16_t>(l.rowH);
+    const int spinBtnW = l.s(32, 42, 62);
+    const int spinValW = l.s(76, 96, 144);
+    const int spinX = lRightEdge - (2 * spinBtnW + spinValW);
+    const uint32_t spinAccent = adaptive_ ? 0xFFA133u : 0x2DD4BFu;
+
+    if (!adaptive_) {
+        rowLabels_.push_back({static_cast<int16_t>(lLblX), ly1,
+                              static_cast<uint16_t>(lLblW), static_cast<uint16_t>(l.rowH), "MULTIPLIER"});
+        buttons_.push_back({static_cast<int16_t>(spinX), ly1,
+                            static_cast<uint16_t>(spinBtnW), static_cast<uint16_t>(l.rowH),
+                            "-", 0x122228u, 0x243F49u,
+                            ControlAction::MultiplierDown, false,
+                            "DECREASE FRAME GENERATION MULTIPLIER (2X .. 20X; OR SCROLL)",
+                            ButtonStyle::SpinButton});
+        buttons_.push_back({static_cast<int16_t>(spinX + spinBtnW), ly1,
+                            static_cast<uint16_t>(spinValW), static_cast<uint16_t>(l.rowH),
+                            std::to_string(multiplier_) + "X", 0x162A32u, spinAccent,
+                            ControlAction::CycleMode, true,
+                            "MULTIPLIER (SCROLL TO ADJUST 2X..20X, CLICK TO CYCLE PRESETS)",
+                            ButtonStyle::SpinValue});
+        buttons_.push_back({static_cast<int16_t>(spinX + spinBtnW + spinValW), ly1,
+                            static_cast<uint16_t>(spinBtnW), static_cast<uint16_t>(l.rowH),
+                            "+", 0x122228u, 0x243F49u,
+                            ControlAction::MultiplierUp, false,
+                            "INCREASE FRAME GENERATION MULTIPLIER (2X .. 20X; OR SCROLL)",
+                            ButtonStyle::SpinButton});
+    } else {
+        rowLabels_.push_back({static_cast<int16_t>(lLblX), ly1,
+                              static_cast<uint16_t>(lLblW), static_cast<uint16_t>(l.rowH), "TARGET FPS"});
+        buttons_.push_back({static_cast<int16_t>(spinX), ly1,
+                            static_cast<uint16_t>(spinBtnW), static_cast<uint16_t>(l.rowH),
+                            "-", 0x122228u, 0x243F49u,
+                            ControlAction::TargetFpsDown, false,
+                            "DECREASE ADAPTIVE TARGET FPS (OR SCROLL WHEEL)",
+                            ButtonStyle::SpinButton});
+        buttons_.push_back({static_cast<int16_t>(spinX + spinBtnW), ly1,
+                            static_cast<uint16_t>(spinValW), static_cast<uint16_t>(l.rowH),
+                            std::to_string(targetFps_), 0x162A32u, spinAccent,
+                            ControlAction::CycleTargetFps, true,
+                            "CLICK TO CYCLE TARGET FPS PRESETS (60 / 120 / 144 / 240 / 360 / 500)",
+                            ButtonStyle::SpinValue});
+        buttons_.push_back({static_cast<int16_t>(spinX + spinBtnW + spinValW), ly1,
+                            static_cast<uint16_t>(spinBtnW), static_cast<uint16_t>(l.rowH),
+                            "+", 0x122228u, 0x243F49u,
+                            ControlAction::TargetFpsUp, false,
+                            "INCREASE ADAPTIVE TARGET FPS (OR SCROLL WHEEL)",
+                            ButtonStyle::SpinButton});
+    }
+
+    // Left Row 2: FLOW SCALE
+    const int16_t ly2 = cardRowY(2);
+    rowLabels_.push_back({static_cast<int16_t>(lLblX), ly2,
+                          static_cast<uint16_t>(lLblW), static_cast<uint16_t>(l.rowH), "FLOW SCALE"});
+    const int fBtnW = l.s(28, 38, 56);
+    const int fSliderW = l.s(106, 138, 208);
+    const int fGap = l.s(4, 6, 9);
+    const int fStartX = lRightEdge - (2 * fBtnW + fSliderW + 2 * fGap);
+    flowSliderX_ = static_cast<int16_t>(fStartX + fBtnW + fGap);
+    flowSliderY_ = ly2;
+    flowSliderW_ = static_cast<uint16_t>(fSliderW);
+    flowSliderH_ = static_cast<uint16_t>(l.rowH);
+
+    buttons_.push_back({static_cast<int16_t>(fStartX), ly2,
+                        static_cast<uint16_t>(fBtnW), static_cast<uint16_t>(l.rowH),
+                        "-", 0x15252Au, 0x14B8A6u, ControlAction::FlowScaleDown, false,
+                        "LOWER OPTICAL FLOW SCALE BY 5%", ButtonStyle::Standard});
+    buttons_.push_back({flowSliderX_, ly2,
+                        flowSliderW_, flowSliderH_,
+                        std::to_string(flowScale_) + "%", 0x0B1518u, 0x14B8A6u,
+                        ControlAction::FlowScaleChanged, true,
+                        "DRAG OR SCROLL TO ADJUST FLOW SCALE (25% .. 100%)",
+                        ButtonStyle::FlowSlider});
+    buttons_.push_back({static_cast<int16_t>(fStartX + fBtnW + fGap + fSliderW + fGap), ly2,
+                        static_cast<uint16_t>(fBtnW), static_cast<uint16_t>(l.rowH),
+                        "+", 0x15252Au, 0x14B8A6u, ControlAction::FlowScaleUp, false,
+                        "RAISE OPTICAL FLOW SCALE BY 5%", ButtonStyle::Standard});
+
+    // Left Row 3: PERFORMANCE switch
+    const int16_t ly3 = cardRowY(3);
+    const int swW = l.s(94, 124, 186);
+    rowLabels_.push_back({static_cast<int16_t>(lLblX), ly3,
+                          static_cast<uint16_t>(lLblW), static_cast<uint16_t>(l.rowH), "PERFORMANCE MODE"});
+    buttons_.push_back({static_cast<int16_t>(lRightEdge - swW), ly3,
+                        static_cast<uint16_t>(swW), static_cast<uint16_t>(l.rowH),
+                        performanceMode_ ? "ON" : "OFF",
+                        performanceMode_ ? 0x123338u : 0x111E23u,
+                        performanceMode_ ? 0xFFA133u : 0x264049u,
+                        ControlAction::TogglePerformanceMode, performanceMode_,
+                        "TOGGLE LSFG PERFORMANCE MODE (LIGHTER SHADER NETWORK)",
+                        ButtonStyle::ToggleSwitch});
+
+    // Right Card Controls (DISPLAY & CAPTURE)
+    const int rLblX = l.rightX + l.cardPad;
+    const int rRightEdge = l.rightX + l.rightW - l.cardPad;
+    const int rLblW = l.s(112, 132, 198);
+
+    // Right Row 0: VSYNC switch
+    const int16_t ry0 = cardRowY(0);
+    rowLabels_.push_back({static_cast<int16_t>(rLblX), ry0,
+                          static_cast<uint16_t>(rLblW), static_cast<uint16_t>(l.rowH), "VSYNC"});
+    buttons_.push_back({static_cast<int16_t>(rRightEdge - swW), ry0,
+                        static_cast<uint16_t>(swW), static_cast<uint16_t>(l.rowH),
+                        vsync_ ? "ON" : "OFF",
+                        vsync_ ? 0x123338u : 0x111E23u,
+                        vsync_ ? 0x2DD4BFu : 0x264049u,
+                        ControlAction::ToggleVsync, vsync_,
+                        vsync_ ? "VSYNC ON (FIFO): LOCKS FPS TO MONITOR HZ"
+                               : "VSYNC OFF (IMMEDIATE): LOW-LATENCY UNCAPPED PRESENTATION",
+                        ButtonStyle::ToggleSwitch});
+
+    // Right Row 1: DRAW FPS switch
+    const int16_t ry1 = cardRowY(1);
+    rowLabels_.push_back({static_cast<int16_t>(rLblX), ry1,
+                          static_cast<uint16_t>(rLblW), static_cast<uint16_t>(l.rowH), "DRAW FPS"});
+    buttons_.push_back({static_cast<int16_t>(rRightEdge - swW), ry1,
+                        static_cast<uint16_t>(swW), static_cast<uint16_t>(l.rowH),
+                        showFps_ ? "ON" : "OFF",
+                        showFps_ ? 0x123338u : 0x111E23u,
+                        showFps_ ? 0x2DD4BFu : 0x264049u,
+                        ControlAction::ToggleFps, showFps_,
+                        "TOGGLE ON-SCREEN FPS COUNTER OVERLAY",
+                        ButtonStyle::ToggleSwitch});
+
+    // Right Row 2: GPU selector
+    const int16_t ry2 = cardRowY(2);
+    const int gpuBtnW = l.s(176, 260, 390);
+    rowLabels_.push_back({static_cast<int16_t>(rLblX), ry2,
+                          static_cast<uint16_t>(rLblW), static_cast<uint16_t>(l.rowH), "GPU"});
+    bool isNvidia = (gpuLabel_.find("NVIDIA") != std::string::npos);
+    buttons_.push_back({static_cast<int16_t>(rRightEdge - gpuBtnW), ry2,
+                        static_cast<uint16_t>(gpuBtnW), static_cast<uint16_t>(l.rowH),
+                        gpuLabel_,
+                        isNvidia ? 0x0F766Eu : 0x134E5Eu,
+                        isNvidia ? 0x2DD4BFu : 0x14B8A6u,
+                        ControlAction::CycleGpu, false,
+                        "CLICK TO SWITCH VULKAN COMPUTE / RENDER GPU DEVICE",
+                        ButtonStyle::Standard});
+
+    // Right Row 3: DISPLAY selector
+    const int16_t ry3 = cardRowY(3);
+    const int dispBtnW = l.s(124, 156, 234);
+    rowLabels_.push_back({static_cast<int16_t>(rLblX), ry3,
+                          static_cast<uint16_t>(rLblW), static_cast<uint16_t>(l.rowH), "DISPLAY"});
+    std::string dispLabel = (displayIndex_ >= 0) ? ("DISP " + std::to_string(displayIndex_)) : "AUTO";
+    buttons_.push_back({static_cast<int16_t>(rRightEdge - dispBtnW), ry3,
+                        static_cast<uint16_t>(dispBtnW), static_cast<uint16_t>(l.rowH),
+                        dispLabel, 0x15252Au, 0x2A4750u,
+                        ControlAction::CycleDisplay, false,
+                        "SELECT TARGET DISPLAY FOR OVERLAY PRESENTATION",
+                        ButtonStyle::Standard});
+
+    // Right Row 4: CAPTURE button
+    const int16_t ry4 = cardRowY(4);
+    const int capBtnW = l.s(140, 200, 300);
+    rowLabels_.push_back({static_cast<int16_t>(rLblX), ry4,
+                          static_cast<uint16_t>(rLblW), static_cast<uint16_t>(l.rowH), "CAPTURE"});
+    buttons_.push_back({static_cast<int16_t>(rRightEdge - capBtnW), ry4,
+                        static_cast<uint16_t>(capBtnW), static_cast<uint16_t>(l.rowH),
+                        "SELECT WINDOW", 0x182A30u, 0x2A4750u,
+                        ControlAction::SelectWindow, false,
+                        "OPEN WINDOW PICKER TO MANUALLY CHOOSE TARGET WINDOW",
+                        ButtonStyle::Standard});
 }
 
 void ControlPanel::setGenerating(bool active) {
@@ -1541,7 +1175,7 @@ void ControlPanel::setGenerating(bool active) {
         if (!generating_) { capFps_ = 0; outFps_ = 0; }
         rebuildButtons();
         draw();
-        emitTraySignals();
+        syncTrayState(true);
     }
 }
 
@@ -1550,6 +1184,7 @@ void ControlPanel::setFps(int capFps, int outFps) {
         capFps_ = capFps;
         outFps_ = outFps;
         draw();
+        syncTrayState(false);
     }
 }
 
@@ -1564,28 +1199,28 @@ void ControlPanel::setMode(bool adaptive, int multiplier) {
     multiplier_ = std::clamp(multiplier, 2, kMaxMultiplier);
     rebuildButtons();
     draw();
-    emitTraySignals();
+    syncTrayState(true);
 }
 
 void ControlPanel::setTargetFps(int targetFps) {
     targetFps_ = std::clamp(targetFps, 30, kMaxTargetFps);
     rebuildButtons();
     draw();
-    emitTraySignals();
+    syncTrayState(true);
 }
 
 void ControlPanel::setFlowScale(int flowScale) {
     flowScale_ = std::clamp(flowScale, 25, 100);
     rebuildButtons();
     draw();
-    emitTraySignals();
+    syncTrayState(true);
 }
 
 void ControlPanel::setPerformanceMode(bool perf) {
     performanceMode_ = perf;
     rebuildButtons();
     draw();
-    emitTraySignals();
+    syncTrayState(true);
 }
 
 void ControlPanel::setLsfgActive(bool active) {
@@ -1615,7 +1250,7 @@ bool ControlPanel::updateFlowScaleFromMouseX(int16_t mx) {
         configChanged_ = true;
         rebuildButtons();
         draw();
-        emitTraySignals();
+        syncTrayState(true);
         return true;
     }
     return false;
@@ -1641,6 +1276,22 @@ void ControlPanel::setShowFps(bool show) {
 void ControlPanel::setVsync(bool enabled) {
     if (vsync_ != enabled) {
         vsync_ = enabled;
+        rebuildButtons();
+        draw();
+    }
+}
+
+void ControlPanel::setMinimizeToTray(bool enabled) {
+    if (minimizeToTray_ != enabled) {
+        minimizeToTray_ = enabled;
+        rebuildButtons();
+        draw();
+    }
+}
+
+void ControlPanel::setOpenAtStartup(bool enabled) {
+    if (openAtStartup_ != enabled) {
+        openAtStartup_ = enabled;
         rebuildButtons();
         draw();
     }
@@ -1701,33 +1352,26 @@ void ControlPanel::draw() {
     if (!conn_ || !windowVisible_) return;
     recreateBackbuffer();
 
-    const int W = std::max<int>(kMinWinW, winW_);
-    const int H = std::max<int>(kMinWinH, winH_);
-    const int padX = std::clamp(W / 22, 12, 36);
-    const int contentW = std::max(200, W - 2 * padX);
-    const int gapX = std::clamp(W / 55, 6, 14);
-    const int headerH = std::clamp(H / 11, 36, 54);
-    const int topGap = std::clamp(H / 65, 6, 12);
-    const int tabY = headerH + topGap;
-    const int tabH = std::clamp(H / 14, 28, 38);
-    const int statusY = tabY + tabH + topGap;
-    const int statusH = std::clamp(H / 10, 40, 64);
-    const int footerH = std::clamp(H / 16, 24, 36);
-    const int rowsTop = statusY + statusH + topGap;
-    const int rowsBottom = H - footerH - std::max(6, topGap / 2);
-    const int availH = std::max(160, rowsBottom - rowsTop);
-    const int gapY = std::clamp(availH / 32, 6, 14);
-    const int rowH = std::clamp((availH - 5 * gapY) / 6, 26, 68);
+    const PanelLayout l = computePanelLayout(winW_, winH_, uiScale_);
+    const int W = l.W;
+    const int H = l.H;
+    const int contentX = l.contentX;
+    const int contentW = l.contentW;
+    const int headerH = l.headerH;
+    const int statusY = l.statusY;
+    const int statusH = l.statusH;
+    const int footerH = l.footerH;
+    const int fs = l.fontScale;
 
-    // Background & Header (Teal & Orange Duck Logo Theme)
+    // Background & Top Header Bar
     fillRect(0, 0, static_cast<uint16_t>(W), static_cast<uint16_t>(H), 0x0A1214);
     fillRect(0, 0, static_cast<uint16_t>(W), static_cast<uint16_t>(headerH), 0x101C20);
     fillRect(0, static_cast<int16_t>(headerH - 2), static_cast<uint16_t>(W), 2,
              generating_ ? 0x14B8A6 : 0xFF8200);
 
-    // Draw the 32x32 Duck Logo in the left of the header bar
-    const int iconSize = std::clamp(headerH - 8, 24, 40);
-    const int iconX = padX;
+    // Duck Logo + Title ("LWFG") aligned with contentX
+    const int iconSize = l.s(30, 38, 56);
+    const int iconX = contentX;
     const int iconY = (headerH - iconSize) / 2;
     for (int iy = 0; iy < iconSize; ++iy) {
         uint32_t srcY = (static_cast<uint32_t>(iy) * kAppIconHeight) / static_cast<uint32_t>(iconSize);
@@ -1741,33 +1385,13 @@ void ControlPanel::draw() {
         }
     }
 
-    int titleLeft = padX + iconSize + 10;
-    int titleScale = (W >= 680 && headerH >= 48) ? 3 : 2;
-    std::string titleStr = (W >= 360) ? "LWFG-LossLess Scaling" : "LWFG";
-    int titleY = (headerH - 7 * titleScale) / 2;
-    drawText(static_cast<int16_t>(titleLeft), static_cast<int16_t>(titleY), titleStr, 0x2DD4BF, titleScale);
+    const int titleScale = l.s(2, 3, 4);
+    const int titleLeft = contentX + iconSize + l.s(8, 12, 18);
+    const int titleY = (headerH - 7 * titleScale) / 2;
+    drawText(static_cast<int16_t>(titleLeft), static_cast<int16_t>(titleY), "LWFG", 0x2DD4BF, titleScale);
 
-    // Header badge on right
-    std::string badgeStr = adaptive_
-        ? (std::string(lsfgActive_ ? "LSFG 3.1 | ADAPT " : "STEAM LSFG REQ | ") + std::to_string(targetFps_))
-        : (std::string(lsfgActive_ ? "LSFG 3.1 | " : "STEAM LSFG REQ | ") + std::to_string(multiplier_) + "X");
-    int badgeTextW = static_cast<int>(badgeStr.size()) * 6;
-    int badgeW = badgeTextW + 16;
-    int badgeH = 19;
-    int badgeX = W - padX - badgeW;
-    if (badgeX > titleLeft + static_cast<int>(titleStr.size()) * 6 * titleScale + 12) {
-        int badgeY = (headerH - badgeH) / 2;
-        uint32_t badgeBg = adaptive_ ? 0x6B3400 : ((multiplier_ >= 4) ? 0x6B3400 : ((multiplier_ == 3) ? 0x0E4F63 : 0x0F524C));
-        uint32_t badgeBorder = adaptive_ ? 0xFF8200 : ((multiplier_ >= 4) ? 0xFF8200 : ((multiplier_ == 3) ? 0x38BDF8 : 0x2DD4BF));
-        fillRect(static_cast<int16_t>(badgeX), static_cast<int16_t>(badgeY),
-                 static_cast<uint16_t>(badgeW), static_cast<uint16_t>(badgeH), badgeBg);
-        drawRectBorder(static_cast<int16_t>(badgeX), static_cast<int16_t>(badgeY),
-                       static_cast<uint16_t>(badgeW), static_cast<uint16_t>(badgeH), badgeBorder);
-        drawText(static_cast<int16_t>(badgeX + 8), static_cast<int16_t>(badgeY + 6), badgeStr, 0xFFFFFF, 1);
-    }
-
-    // Status & Telemetry Card
-    fillRect(static_cast<int16_t>(padX), static_cast<int16_t>(statusY),
+    // Compact Status & Telemetry Strip
+    fillRect(static_cast<int16_t>(contentX), static_cast<int16_t>(statusY),
              static_cast<uint16_t>(contentW), static_cast<uint16_t>(statusH), 0x101C20);
     uint32_t statusAccent = 0xFF8200;
     std::string statusMain;
@@ -1781,7 +1405,10 @@ void ControlPanel::draw() {
         statusColor = 0x2DD4BF;
         statusMain = "TYPE PATH + ENTER (CTRL+V PASTE)";
     } else if (!statusNotice_.empty()) {
-        const bool isSuccess = (statusNotice_.find("LOADED") != std::string::npos);
+        const bool isSuccess = (statusNotice_.find("LOADED") != std::string::npos ||
+                                statusNotice_.find("ENABLED") != std::string::npos ||
+                                statusNotice_.find("DISABLED") != std::string::npos ||
+                                statusNotice_.find("MINIMIZE") != std::string::npos);
         statusAccent = isSuccess ? 0x14B8A6 : 0xF85149;
         statusColor = isSuccess ? 0x2DD4BF : 0xFF7B72;
         statusMain = statusNotice_;
@@ -1802,51 +1429,71 @@ void ControlPanel::draw() {
         statusColor = 0xFFA133;
         statusMain = "READY - PRESS " + hotkeyLabel_ + " OR START";
     }
-    drawRectBorder(static_cast<int16_t>(padX), static_cast<int16_t>(statusY),
+    drawRectBorder(static_cast<int16_t>(contentX), static_cast<int16_t>(statusY),
                    static_cast<uint16_t>(contentW), static_cast<uint16_t>(statusH), 0x223B42);
-    fillRect(static_cast<int16_t>(padX), static_cast<int16_t>(statusY),
-             4, static_cast<uint16_t>(statusH), statusAccent);
+    fillRect(static_cast<int16_t>(contentX), static_cast<int16_t>(statusY),
+             static_cast<uint16_t>(l.s(4, 5, 7)), static_cast<uint16_t>(statusH), statusAccent);
 
-    int statusScale = (W >= 660 && statusH >= 54) ? 3 : 2;
-    int maxStatusPx = contentW - 24;
-    if (static_cast<int>(statusMain.size()) * 6 * statusScale > maxStatusPx && statusScale > 1) {
-        statusScale--;
-    }
-    std::string fittedStatus = fitTextToWidth(statusMain, maxStatusPx, statusScale);
-    int statusTextY = statusY + (statusH - 7 * statusScale) / 2;
-    drawText(static_cast<int16_t>(padX + 14), static_cast<int16_t>(statusTextY),
-             fittedStatus, statusColor, statusScale);
-
-    // If on SETTINGS tab, draw the Lossless Scaling Files Status Card on the left of Row 1
-    if (settingsTab_) {
-        int16_t y1 = static_cast<int16_t>(rowsTop + 1 * (rowH + gapY));
-        int wStatusCard = (contentW - gapX) * 58 / 100;
-        fillRect(static_cast<int16_t>(padX), y1,
-                 static_cast<uint16_t>(wStatusCard), static_cast<uint16_t>(rowH), 0x101C20);
-        uint32_t cardBorder = lsfgActive_ ? 0x14B8A6u : 0xF85149u;
-        drawRectBorder(static_cast<int16_t>(padX), y1,
-                       static_cast<uint16_t>(wStatusCard), static_cast<uint16_t>(rowH), cardBorder);
-        fillRect(static_cast<int16_t>(padX), y1, 3, static_cast<uint16_t>(rowH), cardBorder);
-
-        int maxCardTextPx = std::max(40, wStatusCard - 16);
-        std::string line1 = fitTextToWidth("LOSSLESS SCALING FILES:", maxCardTextPx, 1);
-        std::string line2 = fitTextToWidth(
-            lsfgActive_ ? "STATUS: FOUND (LSFG 3.1)" : "STATUS: NOT FOUND",
-            maxCardTextPx, 1);
-        int textTop = y1 + std::max(3, (rowH - 17) / 2);
-        drawText(static_cast<int16_t>(padX + 10), static_cast<int16_t>(textTop), line1, 0x94B8C0, 1);
-        drawText(static_cast<int16_t>(padX + 10), static_cast<int16_t>(textTop + 10),
-                 line2, lsfgActive_ ? 0x2DD4BF : 0xFF7B72, 1);
+    // Badge pill on right side of status strip
+    const char* lsfgPrefix = lsfgActive_ ? "LSFG 3.1 | " : "STEAM LSFG REQ | ";
+    std::string badgeStr = adaptive_
+        ? (std::string(lsfgPrefix) + "ADAPT " + std::to_string(targetFps_))
+        : (std::string(lsfgPrefix) + std::to_string(multiplier_) + "X");
+    int badgeTextW = std::max(0, static_cast<int>(badgeStr.size()) * 6 * fs - fs);
+    int badgePadX = l.s(8, 12, 18);
+    int badgeW = badgeTextW + 2 * badgePadX;
+    int badgeH = l.s(19, 26, 38);
+    int badgeX = contentX + contentW - badgeW - l.s(8, 10, 14);
+    int badgeY = statusY + (statusH - badgeH) / 2;
+    {
+        uint32_t badgeBg = adaptive_ ? 0x6B3400 : ((multiplier_ >= 4) ? 0x6B3400 : ((multiplier_ == 3) ? 0x0E4F63 : 0x0F524C));
+        uint32_t badgeBorder = adaptive_ ? 0xFF8200 : ((multiplier_ >= 4) ? 0xFF8200 : ((multiplier_ == 3) ? 0x38BDF8 : 0x2DD4BF));
+        fillRect(static_cast<int16_t>(badgeX), static_cast<int16_t>(badgeY),
+                 static_cast<uint16_t>(badgeW), static_cast<uint16_t>(badgeH), badgeBg);
+        drawRectBorder(static_cast<int16_t>(badgeX), static_cast<int16_t>(badgeY),
+                       static_cast<uint16_t>(badgeW), static_cast<uint16_t>(badgeH), badgeBorder);
+        int16_t badgeTextY = static_cast<int16_t>(badgeY + (badgeH - 7 * fs) / 2);
+        drawText(static_cast<int16_t>(badgeX + badgePadX), badgeTextY, badgeStr, 0xFFFFFF, fs);
     }
 
-    // Buttons, Flow Scale Slider, and Settings Location Input Box
+    const int statusTextX = contentX + l.s(14, 18, 26);
+    const int maxStatusPx = std::max(80, badgeX - statusTextX - l.s(12, 14, 20));
+    std::string fittedStatus = fitTextToWidth(statusMain, maxStatusPx, fs);
+    int statusTextY = statusY + (statusH - 7 * fs) / 2;
+    drawText(static_cast<int16_t>(statusTextX), static_cast<int16_t>(statusTextY),
+             fittedStatus, statusColor, fs);
+
+    // Lossless Scaling-style Section Cards
+    for (const auto& card : cards_) {
+        fillRect(card.x, card.y, card.w, card.h, 0x0E191Du);
+        fillRect(card.x, card.y, card.w, static_cast<uint16_t>(l.cardHeaderH), 0x132329u);
+        fillRect(card.x, card.y, static_cast<uint16_t>(l.s(3, 4, 6)), static_cast<uint16_t>(l.cardHeaderH), 0x14B8A6u);
+        fillRect(card.x, static_cast<int16_t>(card.y + l.cardHeaderH - 1), card.w, 1, 0x203740u);
+        drawRectBorder(card.x, card.y, card.w, card.h, 0x203740u);
+
+        std::string fittedTitle = fitTextToWidth(card.title, std::max(40, static_cast<int>(card.w) - l.s(20, 28, 40)), fs);
+        int16_t titleYCard = static_cast<int16_t>(card.y + (l.cardHeaderH - 7 * fs) / 2);
+        drawText(static_cast<int16_t>(card.x + l.s(11, 14, 20)), titleYCard, fittedTitle, 0x2DD4BFu, fs);
+    }
+
+    // Left-aligned Row Labels inside Cards (uniform fontScale)
+    for (const auto& rl : rowLabels_) {
+        std::string fittedLbl = fitTextToWidth(rl.text, std::max(24, static_cast<int>(rl.w)), fs);
+        uint32_t lblColor = 0xA8C5CCu;
+        if (rl.text.rfind("STATUS: FOUND", 0) == 0) lblColor = 0x2DD4BFu;
+        else if (rl.text.rfind("STATUS: NOT FOUND", 0) == 0) lblColor = 0xFF7B72u;
+        int16_t ly = static_cast<int16_t>(rl.y + (static_cast<int>(rl.h) - 7 * fs) / 2);
+        drawText(rl.x, ly, fittedLbl, lblColor, fs);
+    }
+
+    // Controls: Tabs, Primary Action, Spinbox, Sliders, Toggle Switches, Path Box
     for (size_t i = 0; i < buttons_.size(); ++i) {
         const auto& b = buttons_[i];
         bool hovered = (static_cast<int>(i) == hoverIndex_);
-        uint32_t fill = hovered ? lightenColor(b.bgColor, 20) : b.bgColor;
-        uint32_t border = hovered ? lightenColor(b.borderColor, 45) : b.borderColor;
+        uint32_t fill = hovered ? lightenColor(b.bgColor, 18) : b.bgColor;
+        uint32_t border = hovered ? lightenColor(b.borderColor, 40) : b.borderColor;
 
-        if (b.action == ControlAction::EditDllPath) {
+        if (b.style == ButtonStyle::PathBox) {
             fillRect(b.x, b.y, b.w, b.h, editingDllPath_ ? 0x070E10u : fill);
             drawRectBorder(b.x, b.y, b.w, b.h, editingDllPath_ ? 0xFF8200u : border);
             if (editingDllPath_ && b.w > 4 && b.h > 4) {
@@ -1854,8 +1501,8 @@ void ControlPanel::draw() {
                          static_cast<uint16_t>(b.w - 2), 2, 0xFF8200u);
             }
 
-            const int maxBoxPx = std::max(40, static_cast<int>(b.w) - 16);
-            const size_t charsPerLine = std::max<size_t>(10, static_cast<size_t>(maxBoxPx / 6));
+            const int boxPadX = l.s(8, 12, 16);
+            const int maxBoxPx = std::max(40, static_cast<int>(b.w) - 2 * boxPadX);
             std::string displayPath;
             uint32_t pathTextColor = 0xE6F4F1u;
 
@@ -1870,94 +1517,162 @@ void ControlPanel::draw() {
                 pathTextColor = 0x8BAEB5u;
             }
 
-            if (displayPath.size() <= charsPerLine || b.h < 24) {
-                std::string singleLine = displayPath;
-                if (singleLine.size() > charsPerLine) {
-                    singleLine = ".." + singleLine.substr(singleLine.size() - (charsPerLine - 2));
-                }
-                int16_t ty = static_cast<int16_t>(b.y + (static_cast<int>(b.h) - 7) / 2);
-                drawText(static_cast<int16_t>(b.x + 8), ty, singleLine, pathTextColor, 1);
+            int fullPx = std::max(0, static_cast<int>(displayPath.size()) * 6 * fs - fs);
+            if (fullPx <= maxBoxPx) {
+                int16_t ty = static_cast<int16_t>(b.y + (static_cast<int>(b.h) - 7 * fs) / 2);
+                drawText(static_cast<int16_t>(b.x + boxPadX), ty, displayPath, pathTextColor, fs);
             } else {
-                // Split across 2 lines so the entire Lossless.dll path is legible
-                std::string textToShow = displayPath;
-                const size_t maxTwoLines = charsPerLine * 2;
-                if (textToShow.size() > maxTwoLines) {
-                    textToShow = ".." + textToShow.substr(textToShow.size() - (maxTwoLines - 2));
+                const int pathScale = std::max(1, fs - 1);
+                const size_t charsPerLine = std::max<size_t>(10, static_cast<size_t>(maxBoxPx / (6 * pathScale)));
+                if (displayPath.size() <= charsPerLine || static_cast<int>(b.h) < 18 * pathScale + 6) {
+                    std::string singleLine = displayPath;
+                    if (singleLine.size() > charsPerLine) {
+                        singleLine = ".." + singleLine.substr(singleLine.size() - (charsPerLine - 2));
+                    }
+                    int16_t ty = static_cast<int16_t>(b.y + (static_cast<int>(b.h) - 7 * pathScale) / 2);
+                    drawText(static_cast<int16_t>(b.x + boxPadX), ty, singleLine, pathTextColor, pathScale);
+                } else {
+                    std::string textToShow = displayPath;
+                    const size_t maxTwoLines = charsPerLine * 2;
+                    if (textToShow.size() > maxTwoLines) {
+                        textToShow = ".." + textToShow.substr(textToShow.size() - (maxTwoLines - 2));
+                    }
+                    std::string line1 = textToShow.substr(0, charsPerLine);
+                    std::string line2 = textToShow.substr(charsPerLine);
+                    const int lineGap = 3 * pathScale;
+                    const int twoLineH = 14 * pathScale + lineGap;
+                    int16_t topY = static_cast<int16_t>(b.y + std::max(3, (static_cast<int>(b.h) - twoLineH) / 2));
+                    drawText(static_cast<int16_t>(b.x + boxPadX), topY, line1, pathTextColor, pathScale);
+                    drawText(static_cast<int16_t>(b.x + boxPadX), static_cast<int16_t>(topY + 7 * pathScale + lineGap),
+                             line2, pathTextColor, pathScale);
                 }
-                std::string line1 = textToShow.substr(0, charsPerLine);
-                std::string line2 = textToShow.substr(charsPerLine);
-                int16_t topY = static_cast<int16_t>(b.y + std::max(3, (static_cast<int>(b.h) - 17) / 2));
-                drawText(static_cast<int16_t>(b.x + 8), topY, line1, pathTextColor, 1);
-                drawText(static_cast<int16_t>(b.x + 8), static_cast<int16_t>(topY + 10), line2, pathTextColor, 1);
             }
             continue;
         }
 
-        if (b.action == ControlAction::FlowScaleChanged) {
-            // Render interactive Flow Scale slider track, progress fill, and duck-orange thumb knob
+        if (b.style == ButtonStyle::FlowSlider) {
             fillRect(b.x, b.y, b.w, b.h, 0x0B1518);
-            const int trackPad = 3;
+            const int trackPad = l.s(3, 4, 6);
             const int innerW = std::max(12, static_cast<int>(b.w) - 2 * trackPad);
             const int innerH = std::max(6, static_cast<int>(b.h) - 2 * trackPad);
             const double norm = std::clamp((flowScale_ - 25.0) / 75.0, 0.0, 1.0);
-            const int fillW = std::clamp(static_cast<int>(std::lround(innerW * (0.08 + 0.92 * norm))), 8, innerW);
+            const int fillW = std::clamp(static_cast<int>(std::lround(innerW * (0.08 + 0.92 * norm))), l.s(8, 10, 14), innerW);
             const uint32_t barColor = (hovered || draggingFlowSlider_) ? 0x14B8A6 : 0x0F766E;
             fillRect(static_cast<int16_t>(b.x + trackPad), static_cast<int16_t>(b.y + trackPad),
                      static_cast<uint16_t>(fillW), static_cast<uint16_t>(innerH), barColor);
             fillRect(static_cast<int16_t>(b.x + trackPad), static_cast<int16_t>(b.y + trackPad),
                      static_cast<uint16_t>(fillW), 1, 0x2DD4BF);
-            const int knobW = std::min(8, fillW);
+            const int knobW = std::min(l.s(7, 10, 14), fillW);
             const int knobX = static_cast<int>(b.x) + trackPad + fillW - knobW;
             fillRect(static_cast<int16_t>(knobX), static_cast<int16_t>(b.y + trackPad),
                      static_cast<uint16_t>(knobW), static_cast<uint16_t>(innerH),
                      (hovered || draggingFlowSlider_) ? 0xFFA133 : 0xFF8200);
             drawRectBorder(b.x, b.y, b.w, b.h, (hovered || draggingFlowSlider_) ? 0x2DD4BF : border);
-        } else {
+
+            int lblW = std::max(0, static_cast<int>(b.label.size()) * 6 * fs - fs);
+            int16_t tx = static_cast<int16_t>(b.x + std::max(4, (static_cast<int>(b.w) - lblW) / 2));
+            int16_t ty = static_cast<int16_t>(b.y + (static_cast<int>(b.h) - 7 * fs) / 2);
+            drawText(tx, ty, b.label, 0xFFFFFF, fs);
+            continue;
+        }
+
+        if (b.style == ButtonStyle::ToggleSwitch) {
+            fillRect(b.x, b.y, b.w, b.h, fill);
+            drawRectBorder(b.x, b.y, b.w, b.h, border);
+
+            const int pillW = l.s(34, 46, 68);
+            const int pillH = l.s(16, 22, 32);
+            const int pillX = static_cast<int>(b.x) + l.s(8, 10, 14);
+            const int pillY = static_cast<int>(b.y) + (static_cast<int>(b.h) - pillH) / 2;
+            const uint32_t pillBg = b.activeHighlight ? 0x0F766Eu : 0x1B2E35u;
+            const uint32_t pillBorder = b.activeHighlight ? b.borderColor : 0x35535Du;
+            fillRect(static_cast<int16_t>(pillX), static_cast<int16_t>(pillY),
+                     static_cast<uint16_t>(pillW), static_cast<uint16_t>(pillH), pillBg);
+            drawRectBorder(static_cast<int16_t>(pillX), static_cast<int16_t>(pillY),
+                           static_cast<uint16_t>(pillW), static_cast<uint16_t>(pillH), pillBorder);
+
+            const int knobPad = l.s(2, 3, 4);
+            const int knobW = l.s(12, 16, 24);
+            const int knobH = pillH - 2 * knobPad;
+            const int knobX = b.activeHighlight ? (pillX + pillW - knobW - knobPad) : (pillX + knobPad);
+            const int knobY = pillY + knobPad;
+            fillRect(static_cast<int16_t>(knobX), static_cast<int16_t>(knobY),
+                     static_cast<uint16_t>(knobW), static_cast<uint16_t>(knobH),
+                     b.activeHighlight ? b.borderColor : 0x8BAEB5u);
+
+            const int textAreaX = pillX + pillW + l.s(8, 10, 14);
+            const int textAreaW = std::max(20, static_cast<int>(b.x + b.w) - textAreaX - l.s(6, 8, 12));
+            std::string fitted = fitTextToWidth(b.label, textAreaW, fs);
+            int16_t ty = static_cast<int16_t>(b.y + (static_cast<int>(b.h) - 7 * fs) / 2);
+            drawText(static_cast<int16_t>(textAreaX), ty, fitted,
+                     (b.activeHighlight || hovered) ? 0xFFFFFFu : 0xB8D1D8u, fs);
+            continue;
+        }
+
+        if (b.style == ButtonStyle::SpinButton || b.style == ButtonStyle::SpinValue) {
             fillRect(b.x, b.y, b.w, b.h, fill);
             if (b.w > 2 && b.h > 4) {
-                // Subtle top highlight for depth
                 fillRect(static_cast<int16_t>(b.x + 1), static_cast<int16_t>(b.y + 1),
-                         static_cast<uint16_t>(b.w - 2), 1, lightenColor(fill, 18));
+                         static_cast<uint16_t>(b.w - 2), 1, lightenColor(fill, 24));
             }
             drawRectBorder(b.x, b.y, b.w, b.h, border);
-            if (b.activeHighlight && b.w > 4 && b.h > 4) {
+            if (b.style == ButtonStyle::SpinValue && b.w > 4 && b.h > 4) {
                 fillRect(static_cast<int16_t>(b.x + 1), static_cast<int16_t>(b.y + b.h - 3),
                          static_cast<uint16_t>(b.w - 2), 2, border);
             }
+            // Match exact font scale of surrounding buttons & labels
+            int spinScale = fs;
+            int maxLblPx = std::max(8, static_cast<int>(b.w) - l.s(6, 10, 14));
+            while (spinScale > 1 && static_cast<int>(b.label.size()) * 6 * spinScale - spinScale > maxLblPx) {
+                spinScale--;
+            }
+            std::string fitted = fitTextToWidth(b.label, maxLblPx, spinScale);
+            int tw = std::max(0, static_cast<int>(fitted.size()) * 6 * spinScale - spinScale);
+            int16_t tx = static_cast<int16_t>(b.x + std::max(2, (static_cast<int>(b.w) - tw) / 2));
+            int16_t ty = static_cast<int16_t>(b.y + (static_cast<int>(b.h) - 7 * spinScale) / 2);
+            drawText(tx, ty, fitted, (b.style == ButtonStyle::SpinValue || hovered) ? 0xFFFFFFu : 0xD6E8EEu, spinScale);
+            continue;
         }
 
-        int btnScale = (b.h >= 54 && W >= 660) ? 3 : ((b.h >= 24) ? 2 : 1);
-        int maxLabelPx = std::max(8, static_cast<int>(b.w) - 10);
-        while (btnScale > 1 && static_cast<int>(b.label.size()) * 6 * btnScale > maxLabelPx) {
-            btnScale--;
+        // Standard / Tab / Primary Buttons (uniform fontScale)
+        fillRect(b.x, b.y, b.w, b.h, fill);
+        if (b.w > 2 && b.h > 4) {
+            fillRect(static_cast<int16_t>(b.x + 1), static_cast<int16_t>(b.y + 1),
+                     static_cast<uint16_t>(b.w - 2), 1, lightenColor(fill, 18));
         }
-        std::string fittedLabel = fitTextToWidth(b.label, maxLabelPx, btnScale);
-        int textWidth = static_cast<int>(fittedLabel.size()) * 6 * btnScale - btnScale;
-        int16_t tx = static_cast<int16_t>(b.x + std::max(4, (static_cast<int>(b.w) - textWidth) / 2));
-        int16_t ty = static_cast<int16_t>(b.y + (static_cast<int>(b.h) - 7 * btnScale) / 2);
+        drawRectBorder(b.x, b.y, b.w, b.h, border);
+        if ((b.activeHighlight || b.style == ButtonStyle::Tab) && b.activeHighlight && b.w > 4 && b.h > 4) {
+            fillRect(static_cast<int16_t>(b.x + 1), static_cast<int16_t>(b.y + b.h - 3),
+                     static_cast<uint16_t>(b.w - 2), 2, border);
+        }
+
+        int maxLabelPx = std::max(8, static_cast<int>(b.w) - l.s(10, 14, 20));
+        std::string fittedLabel = fitTextToWidth(b.label, maxLabelPx, fs);
+        int textWidth = std::max(0, static_cast<int>(fittedLabel.size()) * 6 * fs - fs);
+        int16_t tx = static_cast<int16_t>(b.x + std::max(l.s(4, 6, 9), (static_cast<int>(b.w) - textWidth) / 2));
+        int16_t ty = static_cast<int16_t>(b.y + (static_cast<int>(b.h) - 7 * fs) / 2);
         uint32_t textColor = (b.activeHighlight || hovered) ? 0xFFFFFF : 0xE6F4F1;
-        drawText(tx, ty, fittedLabel, textColor, btnScale);
+        drawText(tx, ty, fittedLabel, textColor, fs);
     }
 
-    // Clean Footer Bar with version 0.1.6 and dynamic hover tooltips
+    // Clean Footer Bar with version and dynamic hover tooltips
     int footerY = H - footerH;
     fillRect(0, static_cast<int16_t>(footerY), static_cast<uint16_t>(W), static_cast<uint16_t>(footerH), 0x0C1619);
     fillRect(0, static_cast<int16_t>(footerY), static_cast<uint16_t>(W), 1, 0x1F363D);
-    int footerTextY = footerY + (footerH - 7) / 2;
+    int footerTextY = footerY + (footerH - 7 * fs) / 2;
 
-    const std::string versionStr = "version 0.1.6";
-    int versionW = static_cast<int>(versionStr.size()) * 6;
+    const std::string versionStr = std::string("version ") + LFG_VERSION_STRING;
+    int versionW = std::max(0, static_cast<int>(versionStr.size()) * 6 * fs - fs);
 
     if (hoverIndex_ >= 0 && hoverIndex_ < static_cast<int>(buttons_.size()) &&
         !buttons_[hoverIndex_].tooltip.empty()) {
-        int availTooltipW = std::max(50, contentW - versionW - 16);
-        std::string fittedTip = fitTextToWidth(buttons_[hoverIndex_].tooltip, availTooltipW, 1);
-        drawText(static_cast<int16_t>(padX), static_cast<int16_t>(footerTextY), fittedTip, 0x5EEAD4, 1);
+        int availTooltipW = std::max(50, contentW - versionW - l.s(16, 20, 28));
+        std::string fittedTip = fitTextToWidth(buttons_[hoverIndex_].tooltip, availTooltipW, fs);
+        drawText(static_cast<int16_t>(contentX), static_cast<int16_t>(footerTextY), fittedTip, 0x5EEAD4, fs);
     }
 
-    // Right-aligned version 0.1.6
-    int versionX = W - padX - versionW;
-    drawText(static_cast<int16_t>(versionX), static_cast<int16_t>(footerTextY), versionStr, 0xFFA133, 1);
+    int versionX = contentX + contentW - versionW;
+    drawText(static_cast<int16_t>(versionX), static_cast<int16_t>(footerTextY), versionStr, 0xFFA133, fs);
 
     if (backbuf_) {
         xcb_copy_area(conn_, backbuf_, window_, gc_, 0, 0, 0, 0, winW_, winH_);
@@ -1968,10 +1683,28 @@ void ControlPanel::draw() {
 ControlAction ControlPanel::pollEvents() {
     while (g_main_context_iteration(nullptr, FALSE)) {}
 
-    if (pendingTrayAction_ != ControlAction::None) {
-        ControlAction act = pendingTrayAction_;
-        pendingTrayAction_ = ControlAction::None;
-        return act;
+    if (tray_) {
+        const TrayCommand cmd = tray_->takePendingCommand();
+        if (cmd == TrayCommand::ToggleWindow)     toggleTrayWindow();
+        else if (cmd == TrayCommand::ToggleGeneration) return ControlAction::Toggle;
+        else if (cmd == TrayCommand::CycleMode)        return ControlAction::CycleMode;
+        else if (cmd == TrayCommand::SelectWindow)     { showFromTray(); return ControlAction::SelectWindow; }
+        else if (cmd == TrayCommand::Quit)             return ControlAction::Quit;
+    }
+
+    if (globalShortcuts_) {
+        const int gsAct = globalShortcuts_->takePendingAction();
+        if (gsAct == 1) {
+            const auto now = std::chrono::steady_clock::now();
+            if (lastToggleActivation_.time_since_epoch().count() == 0 ||
+                now - lastToggleActivation_ > std::chrono::milliseconds(220)) {
+                lastToggleActivation_ = now;
+                statusNotice_.clear();
+                return ControlAction::Toggle;
+            }
+        } else if (gsAct == 2) {
+            return ControlAction::Quit;
+        }
     }
 
     if (!conn_) return ControlAction::None;
@@ -2000,8 +1733,8 @@ ControlAction ControlPanel::pollEvents() {
             }
             case XCB_CONFIGURE_NOTIFY: {
                 auto* cfg = reinterpret_cast<xcb_configure_notify_event_t*>(ev);
-                uint16_t newW = std::max<uint16_t>(kMinWinW, cfg->width);
-                uint16_t newH = std::max<uint16_t>(kMinWinH, cfg->height);
+                uint16_t newW = std::max<uint16_t>(minWinW_, cfg->width);
+                uint16_t newH = std::max<uint16_t>(minWinH_, cfg->height);
                 if (newW != winW_ || newH != winH_) {
                     winW_ = newW;
                     winH_ = newH;
@@ -2018,8 +1751,12 @@ ControlAction ControlPanel::pollEvents() {
                     if ((mn->state & XCB_BUTTON_MASK_1) == 0) {
                         draggingFlowSlider_ = false;
                         draw();
+                        if (flowSliderDirty_) {
+                            flowSliderDirty_ = false;
+                            result = ControlAction::FlowScaleChanged;
+                        }
                     } else if (updateFlowScaleFromMouseX(mn->event_x)) {
-                        result = ControlAction::FlowScaleChanged;
+                        flowSliderDirty_ = true;
                     }
                 }
                 int newHover = -1;
@@ -2049,6 +1786,10 @@ ControlAction ControlPanel::pollEvents() {
                 if (br->detail == 1 && draggingFlowSlider_) {
                     draggingFlowSlider_ = false;
                     draw();
+                    if (flowSliderDirty_) {
+                        flowSliderDirty_ = false;
+                        result = ControlAction::FlowScaleChanged;
+                    }
                 }
                 break;
             }
@@ -2122,7 +1863,7 @@ ControlAction ControlPanel::pollEvents() {
                             } else if (b.action == ControlAction::ApplyDllPath) {
                                 waitingForHotkey_ = false;
                                 if (editingDllPath_) {
-                                    dllPath_ = sanitizePathInput(dllEditBuffer_);
+                                    dllPath_ = lfg::utils::sanitizePathInput(dllEditBuffer_);
                                     dllEditBuffer_ = dllPath_;
                                     editingDllPath_ = false;
                                 }
@@ -2144,8 +1885,9 @@ ControlAction ControlPanel::pollEvents() {
                                 waitingForHotkey_ = false;
                                 editingDllPath_ = false;
                                 draggingFlowSlider_ = true;
-                                updateFlowScaleFromMouseX(bp->event_x);
-                                result = ControlAction::FlowScaleChanged;
+                                if (updateFlowScaleFromMouseX(bp->event_x)) {
+                                    flowSliderDirty_ = true;
+                                }
                                 draw();
                             } else {
                                 waitingForHotkey_ = false;
@@ -2162,12 +1904,16 @@ ControlAction ControlPanel::pollEvents() {
                     }
                 } else if (bp->detail == 4 || bp->detail == 5) {
                     if (!settingsTab_) {
-                        // Mouse wheel up (4) / down (5) adjusts Flow Scale when hovering the slider row,
-                        // or Adaptive Target FPS anywhere else on the Main tab.
+                        const bool up = (bp->detail == 4);
                         if (bp->event_y >= flowSliderY_ && bp->event_y < flowSliderY_ + flowSliderH_) {
-                            result = (bp->detail == 4) ? ControlAction::FlowScaleUp : ControlAction::FlowScaleDown;
+                            result = up ? ControlAction::FlowScaleUp : ControlAction::FlowScaleDown;
+                        } else if (bp->event_y >= spinRowY_ && bp->event_y < spinRowY_ + spinRowH_) {
+                            if (adaptive_) result = up ? ControlAction::TargetFpsUp : ControlAction::TargetFpsDown;
+                            else result = up ? ControlAction::MultiplierUp : ControlAction::MultiplierDown;
                         } else {
-                            result = (bp->detail == 4) ? ControlAction::TargetFpsUp : ControlAction::TargetFpsDown;
+                            result = adaptive_
+                                ? (up ? ControlAction::TargetFpsUp : ControlAction::TargetFpsDown)
+                                : (up ? ControlAction::MultiplierUp : ControlAction::MultiplierDown);
                         }
                     }
                 }
@@ -2188,7 +1934,7 @@ ControlAction ControlPanel::pollEvents() {
                         break;
                     }
                     if (sym == 0xFF0D || sym == 0xFF8D) { // Return / KP_Enter applies path
-                        dllPath_ = sanitizePathInput(dllEditBuffer_);
+                        dllPath_ = lfg::utils::sanitizePathInput(dllEditBuffer_);
                         dllEditBuffer_ = dllPath_;
                         editingDllPath_ = false;
                         configChanged_ = true;
@@ -2261,10 +2007,10 @@ ControlAction ControlPanel::pollEvents() {
                     waitingForHotkey_ = false;
                     configChanged_ = true;
                     setupGlobalHotkeys(screen_->root);
-                    saveHotkeyConfig();
+                    if (globalShortcuts_) globalShortcuts_->rebind(hotkeyLabel_);
                     rebuildButtons();
                     draw();
-                    emitTraySignals();
+                    syncTrayState(true);
                     std::fprintf(stderr, "[lfg] Start/Stop shortcut changed to: %s\n", hotkeyLabel_.c_str());
                     break;
                 }
@@ -2280,10 +2026,15 @@ ControlAction ControlPanel::pollEvents() {
                     if (!isHotkeyHeld_ &&
                         (lastHotkeyReleaseTime_ == 0 || dtRelease > 25u) &&
                         (lastHotkeyPressTime_ == 0 || dtPress > 220u)) {
+                        const auto now = std::chrono::steady_clock::now();
                         isHotkeyHeld_ = true;
                         lastHotkeyPressTime_ = kp->time;
-                        statusNotice_.clear();
-                        result = ControlAction::Toggle;
+                        if (lastToggleActivation_.time_since_epoch().count() == 0 ||
+                            now - lastToggleActivation_ > std::chrono::milliseconds(220)) {
+                            lastToggleActivation_ = now;
+                            statusNotice_.clear();
+                            result = ControlAction::Toggle;
+                        }
                     }
                 } else if (kp->detail == keyF12_ && (cleanMods & XCB_MOD_MASK_1)) {
                     result = ControlAction::Quit;
@@ -2300,8 +2051,8 @@ ControlAction ControlPanel::pollEvents() {
             }
             case XCB_UNMAP_NOTIFY: {
                 auto* un = reinterpret_cast<xcb_unmap_notify_event_t*>(ev);
-                if (un->window == window_ && windowVisible_) {
-                    // Window manager unmapped the window (e.g. titlebar Minimize button was clicked)
+                if (un->window == window_ && windowVisible_ && minimizeToTray_) {
+                    // Window manager unmapped the window (e.g. titlebar Minimize button clicked with Minimize->Tray enabled)
                     hideToTray();
                 }
                 break;
@@ -2309,7 +2060,7 @@ ControlAction ControlPanel::pollEvents() {
             case XCB_PROPERTY_NOTIFY: {
                 auto* pn = reinterpret_cast<xcb_property_notify_event_t*>(ev);
                 if (pn->atom == netWmStateAtom_ || pn->atom == wmStateAtom_) {
-                    if (windowVisible_ && isWindowMinimizedByWM()) {
+                    if (windowVisible_ && minimizeToTray_ && isWindowMinimizedByWM()) {
                         hideToTray();
                     }
                 }

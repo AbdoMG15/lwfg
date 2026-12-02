@@ -8,7 +8,7 @@ Icon=lfg-linux
 StartupWMClass=lfg-linux
 Terminal=false
 Categories=Game;
-Keywords=lwfg;lfg;frame;generation;lossless;scaling;vulkan;fps;adaptive;lsfg;
+Keywords=lfg;frame;generation;lossless;scaling;vulkan;fps;adaptive;lsfg;
 Actions=ToggleFG;QuitFG;
 
 [Desktop Action ToggleFG]

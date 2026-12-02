@@ -1,19 +1,30 @@
 #include "lfg/present/overlay_window.hpp"
+#include "lfg/present/bitmap_font.hpp"
+#include "lfg/present/window_tracker.hpp"
 
 #include <gio/gio.h>
+#include <vulkan/vulkan_wayland.h>
 #include <vulkan/vulkan_xcb.h>
+#include <wayland-client.h>
 #include <xcb/randr.h>
 #include <xcb/shape.h>
+
+#include "viewporter-client-protocol.h"
+#include "xdg-output-unstable-v1-client-protocol.h"
+
+// wlr-layer-shell's zwlr_layer_shell_v1_get_layer_surface takes a parameter literally named
+// `namespace`, which is a reserved C++ keyword.
+#define namespace namespace_
+#include "wlr-layer-shell-unstable-v1-client-protocol.h"
+#undef namespace
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <stdexcept>
 #include <string>
-#include <unistd.h>
 #include <vector>
 
 namespace lfg::present {
@@ -24,294 +35,440 @@ xcb_atom_t internAtom(xcb_connection_t* c, const char* name) {
     xcb_intern_atom_cookie_t cookie = xcb_intern_atom(c, 0, static_cast<uint16_t>(std::strlen(name)), name);
     xcb_generic_error_t* err = nullptr;
     xcb_intern_atom_reply_t* reply = xcb_intern_atom_reply(c, cookie, &err);
-    if (err) { free(err); return static_cast<xcb_atom_t>(XCB_ATOM_NONE); }
+    if (err) {
+        free(err);
+        return static_cast<xcb_atom_t>(XCB_ATOM_NONE);
+    }
     xcb_atom_t atom = reply ? reply->atom : static_cast<xcb_atom_t>(XCB_ATOM_NONE);
     free(reply);
     return atom;
 }
 
-const uint8_t* glyph5x7(char c) {
-    static const uint8_t kSpace[7] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
-    static const uint8_t kF[7]     = {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10};
-    static const uint8_t kP[7]     = {0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10};
-    static const uint8_t kS[7]     = {0x0E, 0x11, 0x10, 0x0E, 0x01, 0x11, 0x0E};
-    static const uint8_t kX[7]     = {0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11};
-    static const uint8_t kColon[7] = {0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00};
-    static const uint8_t kDash[7]  = {0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00};
-    static const uint8_t kGt[7]    = {0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08};
-    static const uint8_t kDigits[10][7] = {
-        {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E}, // 0
-        {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E}, // 1
-        {0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F}, // 2
-        {0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E}, // 3
-        {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02}, // 4
-        {0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E}, // 5
-        {0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E}, // 6
-        {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08}, // 7
-        {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E}, // 8
-        {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C}, // 9
-    };
-    if (c >= '0' && c <= '9') return kDigits[c - '0'];
-    switch (c) {
-        case 'F': return kF;
-        case 'P': return kP;
-        case 'S': return kS;
-        case 'X': return kX;
-        case ':': return kColon;
-        case '-': return kDash;
-        case '>': return kGt;
-        default:  return kSpace;
+const char* vkFormatName(VkFormat fmt) {
+    switch (fmt) {
+        case VK_FORMAT_B8G8R8A8_UNORM:           return "B8G8R8A8_UNORM";
+        case VK_FORMAT_R8G8B8A8_UNORM:           return "R8G8B8A8_UNORM";
+        case VK_FORMAT_B8G8R8A8_SRGB:            return "B8G8R8A8_SRGB";
+        case VK_FORMAT_R8G8B8A8_SRGB:            return "R8G8B8A8_SRGB";
+        default:                                 return "OTHER";
     }
 }
 
-uint32_t packColor(VkFormat format, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
-    if (format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_R8G8B8A8_SRGB) {
-        return (static_cast<uint32_t>(a) << 24) |
-               (static_cast<uint32_t>(b) << 16) |
-               (static_cast<uint32_t>(g) << 8)  |
-               static_cast<uint32_t>(r);
+uint32_t packHudColor32(VkFormat fmt, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    const bool isRgbOrder = (fmt == VK_FORMAT_R8G8B8A8_UNORM || fmt == VK_FORMAT_R8G8B8A8_SRGB);
+    if (isRgbOrder) {
+        return (static_cast<uint32_t>(a) << 24) | (static_cast<uint32_t>(b) << 16) |
+               (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(r);
     }
-    return (static_cast<uint32_t>(a) << 24) |
-           (static_cast<uint32_t>(r) << 16) |
-           (static_cast<uint32_t>(g) << 8)  |
-           static_cast<uint32_t>(b);
+    return (static_cast<uint32_t>(a) << 24) | (static_cast<uint32_t>(r) << 16) |
+           (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(b);
 }
 
-struct KWinTargetPlacement {
-    bool received = false;
-    bool isMaximized = false;
-    int32_t x = 0;
-    int32_t y = 0;
-};
-
-const char* kTargetInfoIntrospectionXml = R"XML(
-<node>
-  <interface name="org.lfg.TargetInfo">
-    <method name="ReportRect">
-      <arg name="x" type="i" direction="in"/>
-      <arg name="y" type="i" direction="in"/>
-      <arg name="w" type="i" direction="in"/>
-      <arg name="h" type="i" direction="in"/>
-      <arg name="isMax" type="i" direction="in"/>
-    </method>
-  </interface>
-</node>
-)XML";
-
-void targetInfoMethodCall(GDBusConnection*, const gchar*, const gchar*, const gchar*,
-                          const gchar* methodName, GVariant* parameters,
-                          GDBusMethodInvocation* invocation, gpointer userData) {
-    auto* out = static_cast<KWinTargetPlacement*>(userData);
-    if (out && std::strcmp(methodName, "ReportRect") == 0) {
-        gint32 rx = 0, ry = 0, rw = 0, rh = 0, isMax = 0;
-        g_variant_get(parameters, "(iiiii)", &rx, &ry, &rw, &rh, &isMax);
-        out->received = true;
-        out->isMaximized = (isMax != 0);
-        out->x = rx;
-        out->y = ry;
+std::vector<MonitorRect> toMonitorRects(const std::vector<TargetRect>& rects) {
+    std::vector<MonitorRect> out;
+    out.reserve(rects.size());
+    for (const auto& r : rects) {
+        out.push_back(MonitorRect{r.x, r.y, r.width, r.height});
     }
-    g_dbus_method_invocation_return_value(invocation, nullptr);
+    return out;
 }
 
-const GDBusInterfaceVTable kTargetInfoVTable = {
-    targetInfoMethodCall,
-    nullptr,
-    nullptr,
-    {nullptr}
-};
-
-// Queries (and for non-maximized floating windows, centers) the captured window via KWin 6 Scripting.
-// IMPORTANT:
-//  1. Never modifies `w.frameGeometry` if the window is maximized or fullscreen — modifying
-//     `frameGeometry` in KWin un-maximizes the window!
-//  2. Reports the exact on-screen coordinates of the captured client region back over D-Bus so
-//     the overlay blits at the exact same (x, y) as the real window underneath (eliminating vertical
-//     mouse offset caused by panels/taskbars or window titlebars).
-KWinTargetPlacement queryOrCenterViaKWinScript(const std::vector<TargetRect>& monitors,
-                                               const TargetRect& mon,
-                                               int preferredDisplay,
-                                               uint32_t capW, uint32_t capH) {
-    KWinTargetPlacement placement{};
-
-    GError* err = nullptr;
-    GDBusConnection* bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &err);
-    if (!bus) {
-        if (err) g_error_free(err);
-        return placement;
-    }
-
-    const char* uniqueBusName = g_dbus_connection_get_unique_name(bus);
-    GDBusNodeInfo* nodeInfo = g_dbus_node_info_new_for_xml(kTargetInfoIntrospectionXml, &err);
-    if (err) { g_error_free(err); err = nullptr; }
-
-    guint regId = 0;
-    if (nodeInfo && nodeInfo->interfaces && nodeInfo->interfaces[0] && uniqueBusName) {
-        regId = g_dbus_connection_register_object(
-            bus, "/LfgTargetInfo", nodeInfo->interfaces[0], &kTargetInfoVTable, &placement, nullptr, nullptr);
-    }
-
-    const char* jsPath = "/tmp/lfg-center-win.js";
-    {
-        std::ofstream out(jsPath, std::ios::trunc);
-        if (!out.is_open()) {
-            if (regId) g_dbus_connection_unregister_object(bus, regId);
-            if (nodeInfo) g_dbus_node_info_unref(nodeInfo);
-            g_object_unref(bus);
-            return placement;
-        }
-        out << "const mons = [\n";
-        for (const auto& m : monitors) {
-            out << "    { x: " << m.x << ", y: " << m.y
-                << ", width: " << m.width << ", height: " << m.height << " },\n";
-        }
-        out << "];\n"
-            << "const wins = workspace.stackingOrder;\n"
-            << "for (let i = wins.length - 1; i >= 0; --i) {\n"
-            << "    const w = wins[i];\n"
-            << "    if (!w || w.specialWindow || w.minimized) continue;\n"
-            << "    const cap = String(w.caption || '');\n"
-            << "    const cls = String(w.resourceClass || '');\n"
-            << "    const df  = String(w.desktopFileName || '');\n"
-            << "    if (cap === 'LWFG' || cap.indexOf('LWFG') !== -1 || cap.indexOf('LFG') !== -1 || cap.indexOf('Overlay') !== -1) continue;\n"
-            << "    if (cls === 'lfg' || cls === 'LFG' || cls === 'lfg-linux' || df === 'lfg' || df === 'lfg-linux') continue;\n"
-            << "    const fg = w.frameGeometry;\n"
-            << "    const cg = w.clientGeometry ? w.clientGeometry : fg;\n"
-            << "    const fw = Math.round(fg.width);\n"
-            << "    const fh = Math.round(fg.height);\n"
-            << "    const cw = Math.round(cg.width);\n"
-            << "    const ch = Math.round(cg.height);\n"
-            << "    const errClient = Math.abs(cw - " << capW << ") + Math.abs(ch - " << capH << ");\n"
-            << "    const errFrame  = Math.abs(fw - " << capW << ") + Math.abs(fh - " << capH << ");\n"
-            << "    const matchClient = (Math.abs(cw - " << capW << ") <= 24 && Math.abs(ch - " << capH << ") <= 24);\n"
-            << "    const matchFrame  = (Math.abs(fw - " << capW << ") <= 48 && Math.abs(fh - " << capH << ") <= 96);\n"
-            << "    if (!matchClient && !matchFrame) continue;\n"
-            << "    const useClient = (errClient <= errFrame);\n"
-            << "    let targetMon = { x: " << mon.x << ", y: " << mon.y
-            << ", width: " << mon.width << ", height: " << mon.height << " };\n"
-            << "    if (" << preferredDisplay << " < 0 && mons.length > 0) {\n"
-            << "        const wcx = Math.round(cg.x + cw / 2);\n"
-            << "        const wcy = Math.round(cg.y + ch / 2);\n"
-            << "        for (let m = 0; m < mons.length; ++m) {\n"
-            << "            if (wcx >= mons[m].x && wcx < mons[m].x + mons[m].width &&\n"
-            << "                wcy >= mons[m].y && wcy < mons[m].y + mons[m].height) {\n"
-            << "                targetMon = mons[m];\n"
-            << "                break;\n"
-            << "            }\n"
-            << "        }\n"
-            << "    }\n"
-            << "    const isMax = Boolean(w.fullScreen) ||\n"
-            << "                  (w.maximizeMode !== undefined && w.maximizeMode !== 0) ||\n"
-            << "                  (fw >= targetMon.width - 64 && fh >= targetMon.height - 128);\n"
-            << "    if (!isMax) {\n"
-            << "        const offX = useClient ? Math.round(cg.x - fg.x) : 0;\n"
-            << "        const offY = useClient ? Math.round(cg.y - fg.y) : 0;\n"
-            << "        const targetX = targetMon.x + Math.round((targetMon.width - " << capW << ") / 2) - offX;\n"
-            << "        const targetY = targetMon.y + Math.round((targetMon.height - " << capH << ") / 2) - offY;\n"
-            << "        w.frameGeometry = {\n"
-            << "            x: targetX,\n"
-            << "            y: targetY,\n"
-            << "            width: fw,\n"
-            << "            height: fh\n"
-            << "        };\n"
-            << "    }\n"
-            << "    const fg2 = w.frameGeometry;\n"
-            << "    const cg2 = w.clientGeometry ? w.clientGeometry : fg2;\n"
-            << "    const rx = Math.round(useClient ? cg2.x : fg2.x);\n"
-            << "    const ry = Math.round(useClient ? cg2.y : fg2.y);\n";
-        if (uniqueBusName && regId != 0) {
-            out << "    try {\n"
-                << "        callDBus('" << uniqueBusName << "', '/LfgTargetInfo', 'org.lfg.TargetInfo',\n"
-                << "                 'ReportRect', rx, ry, " << capW << ", " << capH << ", isMax ? 1 : 0);\n"
-                << "    } catch (e) {}\n";
-        }
-        out << "    break;\n"
-            << "}\n";
-    }
-
-    const char* pluginName = "lfg_center_target";
-    GVariant* unloadRes = g_dbus_connection_call_sync(
-        bus, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", "unloadScript",
-        g_variant_new("(s)", pluginName), nullptr, G_DBUS_CALL_FLAGS_NONE, 200, nullptr, nullptr);
-    if (unloadRes) g_variant_unref(unloadRes);
-
-    GVariant* loadRes = g_dbus_connection_call_sync(
-        bus, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", "loadScript",
-        g_variant_new("(ss)", jsPath, pluginName), G_VARIANT_TYPE("(i)"),
-        G_DBUS_CALL_FLAGS_NONE, 300, nullptr, nullptr);
-    if (loadRes) {
-        gint32 scriptId = -1;
-        g_variant_get(loadRes, "(i)", &scriptId);
-        g_variant_unref(loadRes);
-
-        if (scriptId >= 0) {
-            std::string scriptObj = "/Scripting/Script" + std::to_string(scriptId);
-            GVariant* runRes = g_dbus_connection_call_sync(
-                bus, "org.kde.KWin", scriptObj.c_str(), "org.kde.kwin.Script", "run",
-                nullptr, nullptr, G_DBUS_CALL_FLAGS_NONE, 300, nullptr, nullptr);
-            if (runRes) g_variant_unref(runRes);
-
-            // Pump the GLib main context briefly so KWin's callDBus(ReportRect) arrives before unload.
-            for (int waitMs = 0; waitMs < 35 && !placement.received; ++waitMs) {
-                while (g_main_context_iteration(nullptr, FALSE)) {}
-                if (!placement.received) ::usleep(1000);
-            }
-
-            GVariant* stopRes = g_dbus_connection_call_sync(
-                bus, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", "unloadScript",
-                g_variant_new("(s)", pluginName), nullptr, G_DBUS_CALL_FLAGS_NONE, 200, nullptr, nullptr);
-            if (stopRes) g_variant_unref(stopRes);
-        }
-    }
-
-    if (regId) g_dbus_connection_unregister_object(bus, regId);
-    if (nodeInfo) g_dbus_node_info_unref(nodeInfo);
-    g_object_unref(bus);
-    ::unlink(jsPath);
-    return placement;
-}
+void onWlOutputName(void*, wl_output*, const char*) {}
+void onWlOutputDescription(void*, wl_output*, const char*) {}
+void onXdgOutputName(void*, zxdg_output_v1*, const char*) {}
+void onXdgOutputDescription(void*, zxdg_output_v1*, const char*) {}
 
 }  // namespace
+
+// --- Wayland static listeners ---
+
+void OverlayWindow::onWlRegistryGlobal(void* data, wl_registry* reg, uint32_t name,
+                                         const char* interface, uint32_t version) {
+    auto* self = static_cast<OverlayWindow*>(data);
+    if (std::strcmp(interface, wl_compositor_interface.name) == 0) {
+        self->wlCompositor_ = static_cast<wl_compositor*>(
+            wl_registry_bind(reg, name, &wl_compositor_interface, std::min(version, 4u)));
+    } else if (std::strcmp(interface, zwlr_layer_shell_v1_interface.name) == 0) {
+        self->wlLayerShell_ = static_cast<zwlr_layer_shell_v1*>(
+            wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, std::min(version, 4u)));
+    } else if (std::strcmp(interface, wp_viewporter_interface.name) == 0) {
+        self->wlViewporter_ = static_cast<wp_viewporter*>(
+            wl_registry_bind(reg, name, &wp_viewporter_interface, 1u));
+    } else if (std::strcmp(interface, zxdg_output_manager_v1_interface.name) == 0) {
+        self->wlXdgOutMgr_ = static_cast<zxdg_output_manager_v1*>(
+            wl_registry_bind(reg, name, &zxdg_output_manager_v1_interface, std::min(version, 3u)));
+    } else if (std::strcmp(interface, wl_output_interface.name) == 0) {
+        auto* out = new WaylandOutput();
+        out->globalName = name;
+        out->wlOutput = static_cast<wl_output*>(
+            wl_registry_bind(reg, name, &wl_output_interface, std::min(version, 4u)));
+        static const wl_output_listener kOutListener = []() {
+            wl_output_listener l{};
+            l.geometry = &OverlayWindow::onWlOutputGeometry;
+            l.mode = &OverlayWindow::onWlOutputMode;
+            l.done = &OverlayWindow::onWlOutputDone;
+            l.scale = &OverlayWindow::onWlOutputScale;
+#ifdef WL_OUTPUT_NAME_SINCE_VERSION
+            l.name = &onWlOutputName;
+#endif
+#ifdef WL_OUTPUT_DESCRIPTION_SINCE_VERSION
+            l.description = &onWlOutputDescription;
+#endif
+            return l;
+        }();
+        wl_output_add_listener(out->wlOutput, &kOutListener, out);
+        self->wlOutputs_.push_back(out);
+    }
+}
+
+void OverlayWindow::onWlRegistryRemove(void*, wl_registry*, uint32_t) {}
+
+void OverlayWindow::onWlOutputGeometry(void* data, wl_output*, int32_t x, int32_t y,
+                                       int32_t, int32_t, int32_t, const char*, const char*, int32_t) {
+    auto* out = static_cast<WaylandOutput*>(data);
+    out->wlX = x;
+    out->wlY = y;
+}
+
+void OverlayWindow::onWlOutputMode(void* data, wl_output*, uint32_t flags,
+                                   int32_t width, int32_t height, int32_t refresh) {
+    auto* out = static_cast<WaylandOutput*>(data);
+    if ((flags & WL_OUTPUT_MODE_CURRENT) || out->modeWidth == 0) {
+        out->modeWidth = width;
+        out->modeHeight = height;
+        out->refreshMhz = refresh;
+    }
+}
+
+void OverlayWindow::onWlOutputDone(void*, wl_output*) {}
+
+void OverlayWindow::onWlOutputScale(void* data, wl_output*, int32_t factor) {
+    auto* out = static_cast<WaylandOutput*>(data);
+    out->scale = std::max(1, factor);
+}
+
+void OverlayWindow::onXdgOutputPos(void* data, zxdg_output_v1*, int32_t x, int32_t y) {
+    auto* out = static_cast<WaylandOutput*>(data);
+    out->xdgX = x;
+    out->xdgY = y;
+    out->hasXdgPos = true;
+}
+
+void OverlayWindow::onXdgOutputSize(void* data, zxdg_output_v1*, int32_t width, int32_t height) {
+    auto* out = static_cast<WaylandOutput*>(data);
+    out->xdgWidth = width;
+    out->xdgHeight = height;
+    out->hasXdgSize = true;
+}
+
+void OverlayWindow::onXdgOutputDone(void*, zxdg_output_v1*) {}
+
+void OverlayWindow::onLayerConfigure(void* data, zwlr_layer_surface_v1* surface,
+                                     uint32_t serial, uint32_t, uint32_t) {
+    auto* self = static_cast<OverlayWindow*>(data);
+    zwlr_layer_surface_v1_ack_configure(surface, serial);
+    self->wlConfigured_ = true;
+}
+
+void OverlayWindow::onLayerClosed(void* data, zwlr_layer_surface_v1*) {
+    auto* self = static_cast<OverlayWindow*>(data);
+    self->wlClosed_ = true;
+}
+
+// --- Construction / Destruction ---
 
 OverlayWindow::OverlayWindow(VulkanContext& vk, const TargetRect& rect, int preferredDisplay,
                              bool showFps, bool vsync)
     : vk_(vk), preferredDisplay_(preferredDisplay), vsync_(vsync), showFps_(showFps) {
-    connection_ = xcb_connect(nullptr, &screenNumber_);
-    if (!connection_ || xcb_connection_has_error(connection_))
-        throw std::runtime_error("xcb_connect failed — no X11/XWayland display available");
+    const char* forceX11 = std::getenv("LFG_FORCE_X11");
+    const bool allowWayland = !(forceX11 && std::strcmp(forceX11, "1") == 0);
 
-    createXcbWindow(rect, preferredDisplay);
-    createSurfaceAndSwapchain();
-    createHudBuffer();
-    renderHudBitmap(0, 0);
+    if (allowWayland && initWayland(rect, preferredDisplay)) {
+        useWayland_ = true;
+        createWaylandSurface();
+        createSurfaceAndSwapchain();
+        // On Wayland, a newly mapped surface only becomes visible when vkQueuePresentKHR submits a buffer.
+        mapped_ = false;
+    } else {
+        cleanupWayland();
+        connection_ = xcb_connect(nullptr, &screenNumber_);
+        if (!connection_ || xcb_connection_has_error(connection_)) {
+            throw std::runtime_error("Neither Wayland layer-shell nor X11 display is available for overlay");
+        }
+        createXcbWindow(rect, preferredDisplay);
+        createSurfaceAndSwapchain();
+    }
 
-    VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    fenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-    VK_CHECK(vkCreateFence(vk_.device(), &fenceInfo, nullptr, &inFlightFence_));
-
-    VkCommandBufferAllocateInfo cmdAlloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-    cmdAlloc.commandPool = vk_.graphicsCommandPool();
-    cmdAlloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cmdAlloc.commandBufferCount = 1;
-    VK_CHECK(vkAllocateCommandBuffers(vk_.device(), &cmdAlloc, &blitCmd_));
+    createPresentResources();
 }
 
 OverlayWindow::~OverlayWindow() {
     if (vk_.device() != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(vk_.device());
-        destroyHudBuffer();
-        if (inFlightFence_) vkDestroyFence(vk_.device(), inFlightFence_, nullptr);
-
+        destroyPresentResources();
         destroySwapchain();
-        if (surface_) vkDestroySurfaceKHR(vk_.instance(), surface_, nullptr);
+        if (surface_) {
+            vkDestroySurfaceKHR(vk_.instance(), surface_, nullptr);
+            surface_ = VK_NULL_HANDLE;
+        }
     }
-    if (connection_) xcb_disconnect(connection_);
+    if (useWayland_) {
+        cleanupWayland();
+    }
+    if (connection_) {
+        xcb_disconnect(connection_);
+        connection_ = nullptr;
+    }
 }
 
 std::vector<const char*> OverlayWindow::requiredInstanceExtensions() {
-    return {VK_KHR_XCB_SURFACE_EXTENSION_NAME};
+    return {VK_KHR_XCB_SURFACE_EXTENSION_NAME, VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME};
 }
 
+// --- Wayland lifecycle ---
+
+void OverlayWindow::setupWaylandXdgOutputs() {
+    if (!wlXdgOutMgr_) return;
+    static const zxdg_output_v1_listener kXdgListener = []() {
+        zxdg_output_v1_listener l{};
+        l.logical_position = &OverlayWindow::onXdgOutputPos;
+        l.logical_size = &OverlayWindow::onXdgOutputSize;
+        l.done = &OverlayWindow::onXdgOutputDone;
+#ifdef ZXDG_OUTPUT_V1_NAME_SINCE_VERSION
+        l.name = &onXdgOutputName;
+#endif
+#ifdef ZXDG_OUTPUT_V1_DESCRIPTION_SINCE_VERSION
+        l.description = &onXdgOutputDescription;
+#endif
+        return l;
+    }();
+    for (WaylandOutput* out : wlOutputs_) {
+        if (!out->xdgOutput && out->wlOutput) {
+            out->xdgOutput = zxdg_output_manager_v1_get_xdg_output(wlXdgOutMgr_, out->wlOutput);
+            zxdg_output_v1_add_listener(out->xdgOutput, &kXdgListener, out);
+        }
+    }
+    wl_display_roundtrip(wlDisplay_);
+}
+
+TargetRect OverlayWindow::selectWaylandMonitor(const TargetRect& requested, int preferredDisplay) {
+    monitors_.clear();
+    monitorPhysExtents_.clear();
+    monitorHz_.clear();
+
+    for (const WaylandOutput* out : wlOutputs_) {
+        if (out->modeWidth <= 0 || out->modeHeight <= 0) continue;
+        const uint32_t physW = static_cast<uint32_t>(out->modeWidth);
+        const uint32_t physH = static_cast<uint32_t>(out->modeHeight);
+        const int32_t logX = out->hasXdgPos ? out->xdgX : out->wlX;
+        const int32_t logY = out->hasXdgPos ? out->xdgY : out->wlY;
+        const uint32_t logW = (out->hasXdgSize && out->xdgWidth > 0)
+                                  ? static_cast<uint32_t>(out->xdgWidth)
+                                  : std::max(1u, physW / static_cast<uint32_t>(std::max(1, out->scale)));
+        const uint32_t logH = (out->hasXdgSize && out->xdgHeight > 0)
+                                  ? static_cast<uint32_t>(out->xdgHeight)
+                                  : std::max(1u, physH / static_cast<uint32_t>(std::max(1, out->scale)));
+        monitors_.push_back(TargetRect{logX, logY, logW, logH});
+        monitorPhysExtents_.push_back(VkExtent2D{physW, physH});
+        monitorHz_.push_back(out->refreshMhz > 0 ? static_cast<double>(out->refreshMhz) / 1000.0 : 0.0);
+    }
+
+    const char* forcedHz = std::getenv("LFG_REFRESH_HZ");
+    auto pick = [&](size_t i) -> TargetRect {
+        selectedMonitorIdx_ = i;
+        refreshHz_ = (i < monitorHz_.size()) ? monitorHz_[i] : 0.0;
+        if (forcedHz) refreshHz_ = std::max(0.0, std::atof(forcedHz));
+        std::fprintf(stderr, "[overlay] display refresh rate: %.2f Hz%s (Wayland)\n", refreshHz_,
+                     forcedHz ? " (LFG_REFRESH_HZ override)" : (refreshHz_ > 0.0 ? "" : " (unknown)"));
+        return monitors_[i];
+    };
+
+    if (monitors_.empty()) {
+        monitors_.push_back(TargetRect{0, 0, 1920, 1080});
+        monitorPhysExtents_.push_back(VkExtent2D{1920, 1080});
+        monitorHz_.push_back(0.0);
+        return pick(0);
+    }
+
+    std::fprintf(stderr, "[overlay] detected %zu Wayland display(s):\n", monitors_.size());
+    for (size_t i = 0; i < monitors_.size(); ++i) {
+        std::fprintf(stderr, "  [%zu] logical=%ux%u+%d+%d physical=%ux%u @ %.2f Hz\n",
+                     i, monitors_[i].width, monitors_[i].height, monitors_[i].x, monitors_[i].y,
+                     monitorPhysExtents_[i].width, monitorPhysExtents_[i].height, monitorHz_[i]);
+    }
+
+    if (preferredDisplay >= 0 && static_cast<size_t>(preferredDisplay) < monitors_.size()) {
+        std::fprintf(stderr, "[overlay] using display [%d]\n", preferredDisplay);
+        return pick(static_cast<size_t>(preferredDisplay));
+    }
+
+    if (requested.width > 0 && requested.height > 0) {
+        int32_t cx = requested.x + static_cast<int32_t>(requested.width) / 2;
+        int32_t cy = requested.y + static_cast<int32_t>(requested.height) / 2;
+        for (size_t i = 0; i < monitors_.size(); ++i) {
+            const auto& m = monitors_[i];
+            if (cx >= m.x && cx < m.x + static_cast<int32_t>(m.width) &&
+                cy >= m.y && cy < m.y + static_cast<int32_t>(m.height)) {
+                return pick(i);
+            }
+        }
+    }
+
+    return pick(0);
+}
+
+bool OverlayWindow::initWayland(const TargetRect& requested, int preferredDisplay) {
+    wlDisplay_ = wl_display_connect(nullptr);
+    if (!wlDisplay_) return false;
+
+    wlRegistry_ = wl_display_get_registry(wlDisplay_);
+    if (!wlRegistry_) return false;
+
+    static const wl_registry_listener kRegListener = {
+        &OverlayWindow::onWlRegistryGlobal,
+        &OverlayWindow::onWlRegistryRemove
+    };
+    wl_registry_add_listener(wlRegistry_, &kRegListener, this);
+    wl_display_roundtrip(wlDisplay_);
+    wl_display_roundtrip(wlDisplay_);
+
+    if (!wlCompositor_ || !wlLayerShell_ || wlOutputs_.empty()) {
+        std::fprintf(stderr, "[overlay] Wayland layer-shell unavailable — falling back to XWayland/X11\n");
+        return false;
+    }
+
+    setupWaylandXdgOutputs();
+    monitorRect_ = selectWaylandMonitor(requested, preferredDisplay);
+    swapchainExtent_ = (selectedMonitorIdx_ < monitorPhysExtents_.size())
+                           ? monitorPhysExtents_[selectedMonitorIdx_]
+                           : VkExtent2D{monitorRect_.width, monitorRect_.height};
+    return true;
+}
+
+void OverlayWindow::createWaylandSurface() {
+    if (!wlDisplay_ || !wlCompositor_ || !wlLayerShell_) return;
+    if (wlSurface_) return;
+
+    wlClosed_ = false;
+    wlConfigured_ = false;
+    wlSurface_ = wl_compositor_create_surface(wlCompositor_);
+
+    wl_region* emptyRegion = wl_compositor_create_region(wlCompositor_);
+    wl_surface_set_input_region(wlSurface_, emptyRegion);
+    wl_region_destroy(emptyRegion);
+
+    wl_output* targetOut = nullptr;
+    size_t validOutIdx = 0;
+    for (WaylandOutput* out : wlOutputs_) {
+        if (out->modeWidth <= 0 || out->modeHeight <= 0) continue;
+        if (validOutIdx == selectedMonitorIdx_) {
+            targetOut = out->wlOutput;
+            break;
+        }
+        ++validOutIdx;
+    }
+
+    wlLayerSurface_ = zwlr_layer_shell_v1_get_layer_surface(
+        wlLayerShell_, wlSurface_, targetOut, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "lfg-overlay");
+    zwlr_layer_surface_v1_set_anchor(
+        wlLayerSurface_,
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+            ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+    zwlr_layer_surface_v1_set_exclusive_zone(wlLayerSurface_, -1);
+    zwlr_layer_surface_v1_set_keyboard_interactivity(
+        wlLayerSurface_, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+    zwlr_layer_surface_v1_set_size(wlLayerSurface_, 0, 0);
+
+    static const zwlr_layer_surface_v1_listener kLayerListener = {
+        &OverlayWindow::onLayerConfigure,
+        &OverlayWindow::onLayerClosed
+    };
+    zwlr_layer_surface_v1_add_listener(wlLayerSurface_, &kLayerListener, this);
+
+    if (wlViewporter_ && monitorRect_.width > 0 && monitorRect_.height > 0) {
+        wlViewport_ = wp_viewporter_get_viewport(wlViewporter_, wlSurface_);
+        wp_viewport_set_destination(wlViewport_,
+                                    static_cast<int32_t>(monitorRect_.width),
+                                    static_cast<int32_t>(monitorRect_.height));
+    }
+
+    wl_surface_commit(wlSurface_);
+    wl_display_roundtrip(wlDisplay_);
+}
+
+void OverlayWindow::destroyWaylandSurface() {
+    if (wlViewport_) {
+        wp_viewport_destroy(wlViewport_);
+        wlViewport_ = nullptr;
+    }
+    if (wlLayerSurface_) {
+        zwlr_layer_surface_v1_destroy(wlLayerSurface_);
+        wlLayerSurface_ = nullptr;
+    }
+    if (wlSurface_) {
+        wl_surface_destroy(wlSurface_);
+        wlSurface_ = nullptr;
+    }
+    wlConfigured_ = false;
+    wlClosed_ = false;
+}
+
+void OverlayWindow::cleanupWayland() {
+    destroyWaylandSurface();
+    for (WaylandOutput* out : wlOutputs_) {
+        if (out->xdgOutput) zxdg_output_v1_destroy(out->xdgOutput);
+        if (out->wlOutput) wl_output_destroy(out->wlOutput);
+        delete out;
+    }
+    wlOutputs_.clear();
+    if (wlXdgOutMgr_) {
+        zxdg_output_manager_v1_destroy(wlXdgOutMgr_);
+        wlXdgOutMgr_ = nullptr;
+    }
+    if (wlViewporter_) {
+        wp_viewporter_destroy(wlViewporter_);
+        wlViewporter_ = nullptr;
+    }
+    if (wlLayerShell_) {
+        zwlr_layer_shell_v1_destroy(wlLayerShell_);
+        wlLayerShell_ = nullptr;
+    }
+    if (wlCompositor_) {
+        wl_compositor_destroy(wlCompositor_);
+        wlCompositor_ = nullptr;
+    }
+    if (wlRegistry_) {
+        wl_registry_destroy(wlRegistry_);
+        wlRegistry_ = nullptr;
+    }
+    if (wlDisplay_) {
+        wl_display_disconnect(wlDisplay_);
+        wlDisplay_ = nullptr;
+    }
+    useWayland_ = false;
+}
+
+// --- Show / Hide / Configuration ---
+
 void OverlayWindow::show() {
+    if (useWayland_) {
+        if (wlClosed_ || !wlSurface_ || surface_ == VK_NULL_HANDLE || swapchain_ == VK_NULL_HANDLE) {
+            if (surface_ != VK_NULL_HANDLE || swapchain_ != VK_NULL_HANDLE) {
+                waitForIdle();
+                vkDeviceWaitIdle(vk_.device());
+                destroySwapchain();
+                if (surface_) {
+                    vkDestroySurfaceKHR(vk_.instance(), surface_, nullptr);
+                    surface_ = VK_NULL_HANDLE;
+                }
+            }
+            destroyWaylandSurface();
+            createWaylandSurface();
+            createSurfaceAndSwapchain();
+        }
+        mapped_ = true;
+        return;
+    }
     if (!connection_ || !window_ || mapped_) return;
     makeClickThroughAndBorderless();
     xcb_map_window(connection_, window_);
@@ -322,6 +479,22 @@ void OverlayWindow::show() {
 }
 
 void OverlayWindow::hide() {
+    if (useWayland_) {
+        if (!mapped_ && !wlSurface_) return;
+        if (vk_.device() != VK_NULL_HANDLE) {
+            waitForIdle();
+            vkDeviceWaitIdle(vk_.device());
+            destroySwapchain();
+            if (surface_) {
+                vkDestroySurfaceKHR(vk_.instance(), surface_, nullptr);
+                surface_ = VK_NULL_HANDLE;
+            }
+        }
+        destroyWaylandSurface();
+        if (wlDisplay_) wl_display_flush(wlDisplay_);
+        mapped_ = false;
+        return;
+    }
     if (!connection_ || !window_ || !mapped_) return;
     xcb_unmap_window(connection_, window_);
     xcb_flush(connection_);
@@ -330,6 +503,34 @@ void OverlayWindow::hide() {
 
 void OverlayWindow::setPreferredDisplay(int displayIndex, const TargetRect& fallbackRect) {
     preferredDisplay_ = displayIndex;
+    if (useWayland_) {
+        const size_t prevIdx = selectedMonitorIdx_;
+        TargetRect rect = selectWaylandMonitor(fallbackRect, preferredDisplay_);
+        const VkExtent2D newExtent = (selectedMonitorIdx_ < monitorPhysExtents_.size())
+                                         ? monitorPhysExtents_[selectedMonitorIdx_]
+                                         : VkExtent2D{rect.width, rect.height};
+        if (prevIdx != selectedMonitorIdx_ || monitorRect_.x != rect.x || monitorRect_.y != rect.y ||
+            swapchainExtent_.width != newExtent.width || swapchainExtent_.height != newExtent.height) {
+            monitorRect_ = rect;
+            swapchainExtent_ = newExtent;
+            if (vk_.device() != VK_NULL_HANDLE) {
+                waitForIdle();
+                vkDeviceWaitIdle(vk_.device());
+                destroySwapchain();
+                if (surface_) {
+                    vkDestroySurfaceKHR(vk_.instance(), surface_, nullptr);
+                    surface_ = VK_NULL_HANDLE;
+                }
+            }
+            destroyWaylandSurface();
+            if (mapped_) {
+                createWaylandSurface();
+                createSurfaceAndSwapchain();
+            }
+        }
+        return;
+    }
+
     TargetRect rect = resolveTargetMonitor(fallbackRect, preferredDisplay_);
     monitorRect_ = rect;
     updateTargetRect(rect);
@@ -347,67 +548,89 @@ void OverlayWindow::setVsync(bool enabled) {
     }
 }
 
+// --- Window tracking & alignment ---
+
 void OverlayWindow::alignWindowedTarget(uint32_t capWidth, uint32_t capHeight) {
     hasTargetPos_ = false;
+    syncTargetPosition(capWidth, capHeight, true);
+}
+
+void OverlayWindow::pollWindowPosition(uint32_t capWidth, uint32_t capHeight) {
+    syncTargetPosition(capWidth, capHeight, false);
+}
+
+void OverlayWindow::syncTargetPosition(uint32_t capWidth, uint32_t capHeight, bool centerIfFloating) {
     if (capWidth == 0 || capHeight == 0) return;
 
-    // 1. Ask KWin for the target window's exact client geometry (and in AUTO display mode, verify
-    //    which monitor the captured window is actually on).
-    if (capWidth < monitorRect_.width || capHeight < monitorRect_.height ||
-        (preferredDisplay_ < 0 && monitors_.size() > 1)) {
-        KWinTargetPlacement kwin =
-            queryOrCenterViaKWinScript(monitors_, monitorRect_, preferredDisplay_, capWidth, capHeight);
-        if (kwin.received) {
+    const bool fitsMonitor = (capWidth < swapchainExtent_.width || capHeight < swapchainExtent_.height ||
+                              capWidth < monitorRect_.width || capHeight < monitorRect_.height);
+    if (fitsMonitor || (preferredDisplay_ < 0 && monitors_.size() > 1)) {
+        const auto monRects = toMonitorRects(monitors_);
+        const MonitorRect curMon{monitorRect_.x, monitorRect_.y, monitorRect_.width, monitorRect_.height};
+        const double scaleX = (monitorRect_.width > 0 && swapchainExtent_.width > 0)
+                                  ? static_cast<double>(swapchainExtent_.width) / static_cast<double>(monitorRect_.width)
+                                  : 1.0;
+        const double scaleY = (monitorRect_.height > 0 && swapchainExtent_.height > 0)
+                                  ? static_cast<double>(swapchainExtent_.height) / static_cast<double>(monitorRect_.height)
+                                  : 1.0;
+        const uint32_t logicalCapW = static_cast<uint32_t>(std::lround(static_cast<double>(capWidth) / scaleX));
+        const uint32_t logicalCapH = static_cast<uint32_t>(std::lround(static_cast<double>(capHeight) / scaleY));
+
+        WindowPlacement placement = queryOrAlignTargetWindow(
+            monRects, curMon, preferredDisplay_,
+            (scaleX > 1.01) ? logicalCapW : capWidth,
+            (scaleY > 1.01) ? logicalCapH : capHeight,
+            centerIfFloating);
+        if (placement.received) {
             if (preferredDisplay_ < 0 && monitors_.size() > 1) {
-                const int32_t wcx = kwin.x + static_cast<int32_t>(capWidth) / 2;
-                const int32_t wcy = kwin.y + static_cast<int32_t>(capHeight) / 2;
+                const int32_t wcx = placement.x + static_cast<int32_t>(logicalCapW) / 2;
+                const int32_t wcy = placement.y + static_cast<int32_t>(logicalCapH) / 2;
                 for (size_t i = 0; i < monitors_.size(); ++i) {
                     const auto& m = monitors_[i];
                     if (wcx >= m.x && wcx < m.x + static_cast<int32_t>(m.width) &&
                         wcy >= m.y && wcy < m.y + static_cast<int32_t>(m.height)) {
                         if (monitorRect_.x != m.x || monitorRect_.y != m.y ||
                             monitorRect_.width != m.width || monitorRect_.height != m.height) {
-                            monitorRect_ = m;
-                            if (i < monitorHz_.size() && monitorHz_[i] > 0.0) {
-                                refreshHz_ = monitorHz_[i];
-                            }
-                            updateTargetRect(m);
-                            swapchainExtent_ = {m.width, m.height};
-                            recreateSwapchain();
-                            std::fprintf(stderr,
-                                         "[overlay] auto-moved overlay to target window's display [%zu] (%ux%u+%d+%d @ %.2f Hz)\n",
-                                         i, m.width, m.height, m.x, m.y, refreshHz_);
+                            setPreferredDisplay(static_cast<int>(i), m);
+                            preferredDisplay_ = -1;
                         }
                         break;
                     }
                 }
             }
-            if (capWidth >= monitorRect_.width && capHeight >= monitorRect_.height) {
+            if (capWidth >= swapchainExtent_.width && capHeight >= swapchainExtent_.height) {
+                hasTargetPos_ = false;
                 return;
             }
-            targetDstX_ = kwin.x - monitorRect_.x;
-            targetDstY_ = kwin.y - monitorRect_.y;
+            const double curScaleX =
+                (monitorRect_.width > 0 && swapchainExtent_.width > 0)
+                    ? static_cast<double>(swapchainExtent_.width) / static_cast<double>(monitorRect_.width)
+                    : 1.0;
+            const double curScaleY =
+                (monitorRect_.height > 0 && swapchainExtent_.height > 0)
+                    ? static_cast<double>(swapchainExtent_.height) / static_cast<double>(monitorRect_.height)
+                    : 1.0;
+            targetDstX_ = static_cast<int32_t>(std::lround(static_cast<double>(placement.x - monitorRect_.x) * curScaleX));
+            targetDstY_ = static_cast<int32_t>(std::lround(static_cast<double>(placement.y - monitorRect_.y) * curScaleY));
             hasTargetPos_ = true;
-            std::fprintf(stderr, "[overlay] aligned to target window at +%d+%d (%s)\n",
-                         targetDstX_, targetDstY_, kwin.isMaximized ? "maximized - preserved" : "centered");
+            if (centerIfFloating) {
+                std::fprintf(stderr, "[overlay] aligned to target window at +%d+%d (%s)\n",
+                             targetDstX_, targetDstY_, placement.isMaximized ? "maximized - preserved" : "centered");
+            }
             return;
         }
     }
 
     if (capWidth >= monitorRect_.width && capHeight >= monitorRect_.height) return;
+    if (useWayland_ || !connection_) return;
 
     const bool likelyMaximized =
         (capWidth >= monitorRect_.width - 64 && capHeight >= monitorRect_.height - 128);
-
-    if (!connection_) return;
     const xcb_setup_t* setup = xcb_get_setup(connection_);
     xcb_screen_iterator_t screenIter = xcb_setup_roots_iterator(setup);
     for (int i = 0; i < screenNumber_; ++i) xcb_screen_next(&screenIter);
     xcb_screen_t* screen = screenIter.data;
 
-    // 2. Fallback for maximized windows when KWin scripting did not report:
-    //    Never move/unmaximize a maximized window! Align it to the monitor's work area (typically
-    //    top-left at y = 0 when the taskbar is at the bottom, or y = workY when the panel is at the top).
     if (likelyMaximized) {
         int32_t workX = monitorRect_.x;
         int32_t workY = monitorRect_.y;
@@ -439,7 +662,6 @@ void OverlayWindow::alignWindowedTarget(uint32_t capWidth, uint32_t capHeight) {
         return;
     }
 
-    // 3. Fallback for non-maximized X11/XWayland floating windows:
     xcb_query_tree_cookie_t treeCookie = xcb_query_tree(connection_, screen->root);
     xcb_query_tree_reply_t* tree = xcb_query_tree_reply(connection_, treeCookie, nullptr);
     if (!tree) return;
@@ -459,11 +681,15 @@ void OverlayWindow::alignWindowedTarget(uint32_t capWidth, uint32_t capHeight) {
         if (attr && geom && attr->map_state == XCB_MAP_STATE_VIEWABLE && !attr->override_redirect) {
             int dw = std::abs(static_cast<int>(geom->width) - static_cast<int>(capWidth));
             int dh = std::abs(static_cast<int>(geom->height) - static_cast<int>(capHeight));
-            if (dw <= 48 && dh <= 96 && !(geom->width == 440 && (geom->height == 388 || geom->height == 438))) {
-                int32_t newX = monitorRect_.x + (static_cast<int32_t>(monitorRect_.width) - geom->width) / 2;
-                int32_t newY = monitorRect_.y + (static_cast<int32_t>(monitorRect_.height) - geom->height) / 2;
-                uint32_t vals[2] = {static_cast<uint32_t>(newX), static_cast<uint32_t>(newY)};
-                xcb_configure_window(connection_, w, XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y, vals);
+            if (dw <= 48 && dh <= 96 && !(geom->width == 540 && geom->height == 680)) {
+                int32_t newX = geom->x;
+                int32_t newY = geom->y;
+                if (centerIfFloating) {
+                    newX = monitorRect_.x + (static_cast<int32_t>(monitorRect_.width) - geom->width) / 2;
+                    newY = monitorRect_.y + (static_cast<int32_t>(monitorRect_.height) - geom->height) / 2;
+                    uint32_t vals[2] = {static_cast<uint32_t>(newX), static_cast<uint32_t>(newY)};
+                    xcb_configure_window(connection_, w, XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y, vals);
+                }
                 targetDstX_ = newX - monitorRect_.x;
                 targetDstY_ = newY - monitorRect_.y;
                 hasTargetPos_ = true;
@@ -480,6 +706,8 @@ void OverlayWindow::alignWindowedTarget(uint32_t capWidth, uint32_t capHeight) {
     xcb_flush(connection_);
 }
 
+// --- XCB fallback backend ---
+
 TargetRect OverlayWindow::resolveTargetMonitor(const TargetRect& requested, int preferredDisplay) {
     const xcb_setup_t* setup = xcb_get_setup(connection_);
     xcb_screen_iterator_t screenIter = xcb_setup_roots_iterator(setup);
@@ -487,6 +715,7 @@ TargetRect OverlayWindow::resolveTargetMonitor(const TargetRect& requested, int 
     xcb_screen_t* screen = screenIter.data;
 
     monitors_.clear();
+    monitorPhysExtents_.clear();
     monitorHz_.clear();
     xcb_randr_get_screen_resources_current_cookie_t resCookie =
         xcb_randr_get_screen_resources_current(connection_, screen->root);
@@ -518,6 +747,7 @@ TargetRect OverlayWindow::resolveTargetMonitor(const TargetRect& requested, int 
                 if (crtc->width > 0 && crtc->height > 0 &&
                     xcb_randr_get_crtc_info_outputs_length(crtc) > 0) {
                     monitors_.push_back(TargetRect{crtc->x, crtc->y, crtc->width, crtc->height});
+                    monitorPhysExtents_.push_back(VkExtent2D{crtc->width, crtc->height});
                     monitorHz_.push_back(modeRefreshHz(crtc->mode));
                 }
                 free(crtc);
@@ -528,27 +758,22 @@ TargetRect OverlayWindow::resolveTargetMonitor(const TargetRect& requested, int 
 
     const char* forcedHz = std::getenv("LFG_REFRESH_HZ");
     auto pick = [&](size_t i) -> TargetRect {
+        selectedMonitorIdx_ = i;
         refreshHz_ = (i < monitorHz_.size()) ? monitorHz_[i] : 0.0;
         if (forcedHz) refreshHz_ = std::max(0.0, std::atof(forcedHz));
-        std::fprintf(stderr, "[overlay] display refresh rate: %.2f Hz%s\n", refreshHz_,
+        std::fprintf(stderr, "[overlay] display refresh rate: %.2f Hz%s (XCB)\n", refreshHz_,
                      forcedHz ? " (LFG_REFRESH_HZ override)" : (refreshHz_ > 0.0 ? "" : " (unknown)"));
         return monitors_[i];
     };
 
     if (monitors_.empty()) {
         monitors_.push_back(TargetRect{0, 0, screen->width_in_pixels, screen->height_in_pixels});
+        monitorPhysExtents_.push_back(VkExtent2D{screen->width_in_pixels, screen->height_in_pixels});
         monitorHz_.push_back(0.0);
         return pick(0);
     }
 
-    std::fprintf(stderr, "[overlay] detected %zu display(s):\n", monitors_.size());
-    for (size_t i = 0; i < monitors_.size(); ++i) {
-        std::fprintf(stderr, "  [%zu] %ux%u at +%d+%d @ %.2f Hz\n", i, monitors_[i].width, monitors_[i].height,
-                     monitors_[i].x, monitors_[i].y, monitorHz_[i]);
-    }
-
     if (preferredDisplay >= 0 && static_cast<size_t>(preferredDisplay) < monitors_.size()) {
-        std::fprintf(stderr, "[overlay] using display [%d]\n", preferredDisplay);
         return pick(static_cast<size_t>(preferredDisplay));
     }
 
@@ -559,8 +784,6 @@ TargetRect OverlayWindow::resolveTargetMonitor(const TargetRect& requested, int 
             const auto& m = monitors_[i];
             if (cx >= m.x && cx < m.x + static_cast<int32_t>(m.width) &&
                 cy >= m.y && cy < m.y + static_cast<int32_t>(m.height)) {
-                std::fprintf(stderr, "[overlay] matched target window position to display [%zu] (%ux%u+%d+%d)\n",
-                             i, m.width, m.height, m.x, m.y);
                 return pick(i);
             }
         }
@@ -576,8 +799,6 @@ TargetRect OverlayWindow::resolveTargetMonitor(const TargetRect& requested, int 
             const auto& m = monitors_[i];
             if (px >= m.x && px < m.x + static_cast<int32_t>(m.width) &&
                 py >= m.y && py < m.y + static_cast<int32_t>(m.height)) {
-                std::fprintf(stderr, "[overlay] placing overlay on active display [%zu] (%ux%u+%d+%d)\n",
-                             i, m.width, m.height, m.x, m.y);
                 return pick(i);
             }
         }
@@ -597,14 +818,14 @@ void OverlayWindow::createXcbWindow(const TargetRect& requested, int preferredDi
 
     window_ = xcb_generate_id(connection_);
     uint32_t valueMask = XCB_CW_BACK_PIXEL | XCB_CW_BORDER_PIXEL | XCB_CW_OVERRIDE_REDIRECT |
-                          XCB_CW_EVENT_MASK | XCB_CW_COLORMAP;
+                         XCB_CW_EVENT_MASK | XCB_CW_COLORMAP;
     uint32_t values[] = {
         screen->black_pixel, 0, 1, XCB_EVENT_MASK_STRUCTURE_NOTIFY, screen->default_colormap,
     };
     xcb_create_window(connection_, screen->root_depth, window_, screen->root, static_cast<int16_t>(rect.x),
-                       static_cast<int16_t>(rect.y), static_cast<uint16_t>(rect.width),
-                       static_cast<uint16_t>(rect.height), 0, XCB_WINDOW_CLASS_INPUT_OUTPUT,
-                       screen->root_visual, valueMask, values);
+                      static_cast<int16_t>(rect.y), static_cast<uint16_t>(rect.width),
+                      static_cast<uint16_t>(rect.height), 0, XCB_WINDOW_CLASS_INPUT_OUTPUT,
+                      screen->root_visual, valueMask, values);
 
     swapchainExtent_ = {rect.width, rect.height};
     makeClickThroughAndBorderless();
@@ -613,18 +834,19 @@ void OverlayWindow::createXcbWindow(const TargetRect& requested, int preferredDi
 }
 
 void OverlayWindow::makeClickThroughAndBorderless() {
+    if (useWayland_ || !connection_) return;
     xcb_atom_t netWmState = internAtom(connection_, "_NET_WM_STATE");
     xcb_atom_t stateAbove = internAtom(connection_, "_NET_WM_STATE_ABOVE");
     xcb_atom_t stateSkipTaskbar = internAtom(connection_, "_NET_WM_STATE_SKIP_TASKBAR");
     xcb_atom_t stateSkipPager = internAtom(connection_, "_NET_WM_STATE_SKIP_PAGER");
     xcb_atom_t states[] = {stateAbove, stateSkipTaskbar, stateSkipPager};
     xcb_change_property(connection_, XCB_PROP_MODE_REPLACE, window_, netWmState, XCB_ATOM_ATOM, 32,
-                         3, states);
+                        3, states);
 
     xcb_atom_t netWmWindowType = internAtom(connection_, "_NET_WM_WINDOW_TYPE");
     xcb_atom_t typeUtility = internAtom(connection_, "_NET_WM_WINDOW_TYPE_UTILITY");
     xcb_change_property(connection_, XCB_PROP_MODE_REPLACE, window_, netWmWindowType, XCB_ATOM_ATOM,
-                         32, 1, &typeUtility);
+                        32, 1, &typeUtility);
 
     const char* overlayTitle = "LFG Overlay";
     xcb_change_property(connection_, XCB_PROP_MODE_REPLACE, window_, XCB_ATOM_WM_NAME,
@@ -643,69 +865,113 @@ void OverlayWindow::makeClickThroughAndBorderless() {
     if (netWmWindowOpacity != XCB_ATOM_NONE) {
         uint32_t opacity = 0xFEFFFFFFu;
         xcb_change_property(connection_, XCB_PROP_MODE_REPLACE, window_, netWmWindowOpacity,
-                             XCB_ATOM_CARDINAL, 32, 1, &opacity);
+                            XCB_ATOM_CARDINAL, 32, 1, &opacity);
     }
 
     const xcb_query_extension_reply_t* shapeExt = xcb_get_extension_data(connection_, &xcb_shape_id);
     if (shapeExt && shapeExt->present) {
         xcb_shape_rectangles(connection_, XCB_SHAPE_SO_SET, XCB_SHAPE_SK_INPUT, XCB_CLIP_ORDERING_UNSORTED,
-                              window_, 0, 0, 0, nullptr);
-    } else {
-        std::fprintf(stderr, "[overlay] X SHAPE extension unavailable — overlay will NOT be click-through\n");
+                             window_, 0, 0, 0, nullptr);
     }
 }
 
-void OverlayWindow::createHudBuffer() {
-    VkDeviceSize size = static_cast<VkDeviceSize>(kHudWidth) * kHudHeight * sizeof(uint32_t);
+void OverlayWindow::updateTargetRect(const TargetRect& rect) {
+    if (useWayland_ || !connection_ || !window_) return;
+    uint32_t values[] = {static_cast<uint32_t>(rect.x), static_cast<uint32_t>(rect.y), rect.width, rect.height};
+    xcb_configure_window(connection_, window_,
+                         XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y | XCB_CONFIG_WINDOW_WIDTH |
+                             XCB_CONFIG_WINDOW_HEIGHT,
+                         values);
+    xcb_flush(connection_);
+}
+
+// --- Present 2-slot ring & lock-free HUD ---
+
+void OverlayWindow::createPresentResources() {
+    const VkDeviceSize hudSize = static_cast<VkDeviceSize>(kHudWidth) * kHudHeight * sizeof(uint32_t);
+
+    VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    fenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+
+    VkCommandBufferAllocateInfo cmdAlloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    cmdAlloc.commandPool = vk_.graphicsCommandPool();
+    cmdAlloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cmdAlloc.commandBufferCount = 1;
+
     VkBufferCreateInfo bufInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    bufInfo.size = size;
+    bufInfo.size = hudSize;
     bufInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     bufInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    VK_CHECK(vkCreateBuffer(vk_.device(), &bufInfo, nullptr, &hudBuffer_));
 
-    VkMemoryRequirements memReqs;
-    vkGetBufferMemoryRequirements(vk_.device(), hudBuffer_, &memReqs);
-    VkMemoryAllocateInfo allocInfo{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    allocInfo.allocationSize = memReqs.size;
-    allocInfo.memoryTypeIndex = vk_.findMemoryType(
-        memReqs.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    VK_CHECK(vkAllocateMemory(vk_.device(), &allocInfo, nullptr, &hudMemory_));
-    VK_CHECK(vkBindBufferMemory(vk_.device(), hudBuffer_, hudMemory_, 0));
+    for (auto& slot : presentSlots_) {
+        VK_CHECK(vkAllocateCommandBuffers(vk_.device(), &cmdAlloc, &slot.cmd));
+        VK_CHECK(vkCreateFence(vk_.device(), &fenceInfo, nullptr, &slot.fence));
 
-    void* mapped = nullptr;
-    VK_CHECK(vkMapMemory(vk_.device(), hudMemory_, 0, size, 0, &mapped));
-    hudMapped_ = static_cast<uint32_t*>(mapped);
+        VK_CHECK(vkCreateBuffer(vk_.device(), &bufInfo, nullptr, &slot.hudBuffer));
+        VkMemoryRequirements memReqs;
+        vkGetBufferMemoryRequirements(vk_.device(), slot.hudBuffer, &memReqs);
+        VkMemoryAllocateInfo allocInfo{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        allocInfo.allocationSize = memReqs.size;
+        allocInfo.memoryTypeIndex = vk_.findMemoryType(
+            memReqs.memoryTypeBits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        VK_CHECK(vkAllocateMemory(vk_.device(), &allocInfo, nullptr, &slot.hudMemory));
+        VK_CHECK(vkBindBufferMemory(vk_.device(), slot.hudBuffer, slot.hudMemory, 0));
+        VK_CHECK(vkMapMemory(vk_.device(), slot.hudMemory, 0, hudSize, 0, &slot.hudMapped));
+
+        renderHudBitmap(slot, 0, 0);
+    }
 }
 
-void OverlayWindow::destroyHudBuffer() {
-    if (hudMemory_) {
-        if (hudMapped_) {
-            vkUnmapMemory(vk_.device(), hudMemory_);
-            hudMapped_ = nullptr;
+void OverlayWindow::destroyPresentResources() {
+    for (auto& slot : presentSlots_) {
+        if (slot.hudMemory) {
+            if (slot.hudMapped) {
+                vkUnmapMemory(vk_.device(), slot.hudMemory);
+                slot.hudMapped = nullptr;
+            }
+            vkFreeMemory(vk_.device(), slot.hudMemory, nullptr);
+            slot.hudMemory = VK_NULL_HANDLE;
         }
-        vkFreeMemory(vk_.device(), hudMemory_, nullptr);
-        hudMemory_ = VK_NULL_HANDLE;
-    }
-    if (hudBuffer_) {
-        vkDestroyBuffer(vk_.device(), hudBuffer_, nullptr);
-        hudBuffer_ = VK_NULL_HANDLE;
+        if (slot.hudBuffer) {
+            vkDestroyBuffer(vk_.device(), slot.hudBuffer, nullptr);
+            slot.hudBuffer = VK_NULL_HANDLE;
+        }
+        if (slot.fence) {
+            vkDestroyFence(vk_.device(), slot.fence, nullptr);
+            slot.fence = VK_NULL_HANDLE;
+        }
+        slot.cmd = VK_NULL_HANDLE;
+        slot.hudCopies.clear();
     }
 }
 
-void OverlayWindow::renderHudBitmap(int capFps, int outFps) {
-    if (!hudMapped_) return;
-    if (capFps == lastCapFps_ && outFps == lastOutFps_ && !hudCopies_.empty()) return;
-    lastCapFps_ = capFps;
-    lastOutFps_ = outFps;
+void OverlayWindow::renderHudBitmap(PresentSlot& slot, int capFps, int outFps) {
+    if (!slot.hudMapped) return;
+    if (slot.renderedCapFps == capFps && slot.renderedOutFps == outFps &&
+        slot.hudFormat == swapchainFormat_ && !slot.hudCopies.empty()) {
+        return;
+    }
+    slot.renderedCapFps = capFps;
+    slot.renderedOutFps = outFps;
+    slot.hudFormat = swapchainFormat_;
 
-    // Transparent background: clear all pixels to 0 (no black bar)
-    std::memset(hudMapped_, 0, kHudWidth * kHudHeight * sizeof(uint32_t));
-    hudCopies_.clear();
+    constexpr uint32_t bpp = sizeof(uint32_t);
+    auto* px32 = static_cast<uint32_t*>(slot.hudMapped);
 
-    const uint32_t shadowColor = packColor(swapchainFormat_, 12, 14, 18, 255);
-    const uint32_t textColor   = packColor(swapchainFormat_, 255, 255, 255, 255);
+    auto getPx = [&](uint32_t idx) -> uint32_t {
+        return px32[idx];
+    };
+    auto setPx = [&](uint32_t idx, uint32_t val) {
+        px32[idx] = val;
+    };
 
-    // Show only before -> after framerate (no 2X/3X prefix)
+    std::memset(slot.hudMapped, 0, static_cast<size_t>(kHudWidth) * kHudHeight * bpp);
+    slot.hudCopies.clear();
+
+    const uint32_t shadowColor = packHudColor32(swapchainFormat_, 12, 14, 18, 255);
+    const uint32_t textColor   = packHudColor32(swapchainFormat_, 255, 255, 255, 255);
+
     char label[32];
     std::snprintf(label, sizeof(label), "%3d -> %-3d", capFps, outFps);
 
@@ -719,7 +985,7 @@ void OverlayWindow::renderHudBitmap(int capFps, int outFps) {
     textPixels.reserve(64 * kScale * kScale);
 
     for (size_t i = 0; label[i] != '\0'; ++i) {
-        const uint8_t* rows = glyph5x7(label[i]);
+        const uint8_t* rows = glyph5x7Full(label[i]);
         for (int gy = 0; gy < 7; ++gy) {
             uint8_t rowBits = rows[gy];
             for (int gx = 0; gx < 5; ++gx) {
@@ -740,7 +1006,6 @@ void OverlayWindow::renderHudBitmap(int capFps, int outFps) {
         cursorX += kCharW + kSpacing;
     }
 
-    // 1. Draw 1-pixel shadow outline around glyphs so numbers remain crisp over any game background
     for (const auto& [px, py] : textPixels) {
         for (int dy = -1; dy <= 1; ++dy) {
             for (int dx = -1; dx <= 1; ++dx) {
@@ -749,37 +1014,32 @@ void OverlayWindow::renderHudBitmap(int capFps, int outFps) {
                 int ny = py + dy;
                 if (nx >= 0 && nx < static_cast<int>(kHudWidth) &&
                     ny >= 0 && ny < static_cast<int>(kHudHeight)) {
-                    if (hudMapped_[ny * kHudWidth + nx] == 0) {
-                        hudMapped_[ny * kHudWidth + nx] = shadowColor;
-                    }
+                    const uint32_t idx = static_cast<uint32_t>(ny) * kHudWidth + static_cast<uint32_t>(nx);
+                    if (getPx(idx) == 0) setPx(idx, shadowColor);
                 }
             }
         }
     }
 
-    // 2. Draw glyph text pixels
     for (const auto& [px, py] : textPixels) {
-        hudMapped_[py * kHudWidth + px] = textColor;
+        setPx(static_cast<uint32_t>(py) * kHudWidth + static_cast<uint32_t>(px), textColor);
     }
 
-    // 3. Scan lines to generate contiguous copy runs (leaving transparent background uncopied)
     for (uint32_t y = 0; y < kHudHeight; ++y) {
         uint32_t x = 0;
         while (x < kHudWidth) {
-            if (hudMapped_[y * kHudWidth + x] != 0) {
+            if (getPx(y * kHudWidth + x) != 0) {
                 uint32_t startX = x;
-                while (x < kHudWidth && hudMapped_[y * kHudWidth + x] != 0) {
-                    ++x;
-                }
+                while (x < kHudWidth && getPx(y * kHudWidth + x) != 0) ++x;
                 uint32_t runLen = x - startX;
                 VkBufferImageCopy copy{};
-                copy.bufferOffset = (y * kHudWidth + startX) * sizeof(uint32_t);
+                copy.bufferOffset = static_cast<VkDeviceSize>(y * kHudWidth + startX) * bpp;
                 copy.bufferRowLength = kHudWidth;
                 copy.bufferImageHeight = kHudHeight;
                 copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
                 copy.imageOffset = {static_cast<int32_t>(12 + startX), static_cast<int32_t>(12 + y), 0};
                 copy.imageExtent = {runLen, 1, 1};
-                hudCopies_.push_back(copy);
+                slot.hudCopies.push_back(copy);
             } else {
                 ++x;
             }
@@ -788,30 +1048,33 @@ void OverlayWindow::renderHudBitmap(int capFps, int outFps) {
 }
 
 void OverlayWindow::setFps(float captureFps, float outputFps) {
-    int capRounded = static_cast<int>(std::lround(captureFps));
-    int outRounded = static_cast<int>(std::lround(outputFps));
-    if (capRounded == lastCapFps_ && outRounded == lastOutFps_) return;
-    // The HUD buffer may still be read by an in-flight blit (presentImage no longer blocks after
-    // submitting), so wait for it before rewriting the host-visible pixels. Happens at most 4x/second.
-    if (inFlightFence_ != VK_NULL_HANDLE) {
-        VK_CHECK(vkWaitForFences(vk_.device(), 1, &inFlightFence_, VK_TRUE, UINT64_MAX));
-    }
-    renderHudBitmap(capRounded, outRounded);
+    atomicCapFps_.store(std::max(0, static_cast<int>(std::lround(captureFps))), std::memory_order_relaxed);
+    atomicOutFps_.store(std::max(0, static_cast<int>(std::lround(outputFps))), std::memory_order_relaxed);
 }
+
+// --- Vulkan surface & swapchain ---
 
 void OverlayWindow::createSurfaceAndSwapchain() {
     if (surface_ == VK_NULL_HANDLE) {
-        VkXcbSurfaceCreateInfoKHR surfaceInfo{VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR};
-        surfaceInfo.connection = connection_;
-        surfaceInfo.window = window_;
-        VK_CHECK(vkCreateXcbSurfaceKHR(vk_.instance(), &surfaceInfo, nullptr, &surface_));
+        if (useWayland_) {
+            VkWaylandSurfaceCreateInfoKHR surfaceInfo{VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR};
+            surfaceInfo.display = wlDisplay_;
+            surfaceInfo.surface = wlSurface_;
+            VK_CHECK(vkCreateWaylandSurfaceKHR(vk_.instance(), &surfaceInfo, nullptr, &surface_));
+        } else {
+            VkXcbSurfaceCreateInfoKHR surfaceInfo{VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR};
+            surfaceInfo.connection = connection_;
+            surfaceInfo.window = window_;
+            VK_CHECK(vkCreateXcbSurfaceKHR(vk_.instance(), &surfaceInfo, nullptr, &surface_));
+        }
 
         VkBool32 canPresent = VK_FALSE;
         VK_CHECK(vkGetPhysicalDeviceSurfaceSupportKHR(vk_.physicalDevice(), vk_.queueFamilies().graphicsPresent,
-                                                        surface_, &canPresent));
-        if (!canPresent)
-            throw std::runtime_error("The selected GPU cannot present to this X11 window "
+                                                       surface_, &canPresent));
+        if (!canPresent) {
+            throw std::runtime_error("The selected GPU cannot present to this overlay surface "
                                      "(on a hybrid laptop, try running without --nvidia)");
+        }
     }
 
     VkSurfaceCapabilitiesKHR caps;
@@ -821,17 +1084,37 @@ void OverlayWindow::createSurfaceAndSwapchain() {
     vkGetPhysicalDeviceSurfaceFormatsKHR(vk_.physicalDevice(), surface_, &formatCount, nullptr);
     std::vector<VkSurfaceFormatKHR> formats(formatCount);
     vkGetPhysicalDeviceSurfaceFormatsKHR(vk_.physicalDevice(), surface_, &formatCount, formats.data());
-    VkSurfaceFormatKHR chosenFormat = formats[0];
-    for (const auto& f : formats) {
-        if (f.format == VK_FORMAT_B8G8R8A8_UNORM) { chosenFormat = f; break; }
+    if (formats.empty()) {
+        throw std::runtime_error("vkGetPhysicalDeviceSurfaceFormatsKHR returned 0 surface formats");
     }
+
+    VkSurfaceFormatKHR chosenFormat = formats[0];
+    bool found = false;
+    for (const auto& f : formats) {
+        if (f.format == VK_FORMAT_B8G8R8A8_UNORM &&
+            f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+            chosenFormat = f;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        for (const auto& f : formats) {
+            if (f.format == VK_FORMAT_B8G8R8A8_UNORM) {
+                chosenFormat = f;
+                break;
+            }
+        }
+    }
+
     swapchainFormat_ = chosenFormat.format;
+    std::fprintf(stderr, "[overlay] swapchain format=%s\n", vkFormatName(swapchainFormat_));
 
     uint32_t presentModeCount = 0;
     vkGetPhysicalDeviceSurfacePresentModesKHR(vk_.physicalDevice(), surface_, &presentModeCount, nullptr);
     std::vector<VkPresentModeKHR> presentModes(presentModeCount);
     vkGetPhysicalDeviceSurfacePresentModesKHR(vk_.physicalDevice(), surface_, &presentModeCount,
-                                               presentModes.data());
+                                              presentModes.data());
     auto hasMode = [&](VkPresentModeKHR m) {
         return std::find(presentModes.begin(), presentModes.end(), m) != presentModes.end();
     };
@@ -863,9 +1146,9 @@ void OverlayWindow::createSurfaceAndSwapchain() {
     swapchainExtent_ = caps.currentExtent.width != UINT32_MAX
                            ? caps.currentExtent
                            : VkExtent2D{std::clamp(swapchainExtent_.width, caps.minImageExtent.width,
-                                                    caps.maxImageExtent.width),
+                                                   caps.maxImageExtent.width),
                                         std::clamp(swapchainExtent_.height, caps.minImageExtent.height,
-                                                    caps.maxImageExtent.height)};
+                                                   caps.maxImageExtent.height)};
 
     uint32_t desiredImages = (chosenPresentMode == VK_PRESENT_MODE_MAILBOX_KHR ||
                               chosenPresentMode == VK_PRESENT_MODE_IMMEDIATE_KHR)
@@ -888,7 +1171,10 @@ void OverlayWindow::createSurfaceAndSwapchain() {
     for (VkCompositeAlphaFlagBitsKHR candidate :
          {VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
           VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR, VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR}) {
-        if (caps.supportedCompositeAlpha & candidate) { compositeAlpha = candidate; break; }
+        if (caps.supportedCompositeAlpha & candidate) {
+            compositeAlpha = candidate;
+            break;
+        }
     }
     swapInfo.compositeAlpha = compositeAlpha;
     swapInfo.presentMode = chosenPresentMode;
@@ -902,6 +1188,7 @@ void OverlayWindow::createSurfaceAndSwapchain() {
 
     imageAvailable_.resize(swapImageCount);
     renderFinished_.resize(swapImageCount);
+    imageInitialized_.assign(swapImageCount, 0);
     syncIndex_ = 0;
     imageBlitRect_.assign(swapImageCount, TargetRect{0, 0, swapchainExtent_.width, swapchainExtent_.height});
     VkSemaphoreCreateInfo semInfo{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
@@ -909,49 +1196,10 @@ void OverlayWindow::createSurfaceAndSwapchain() {
         VK_CHECK(vkCreateSemaphore(vk_.device(), &semInfo, nullptr, &imageAvailable_[i]));
         VK_CHECK(vkCreateSemaphore(vk_.device(), &semInfo, nullptr, &renderFinished_[i]));
     }
-
-    VkCommandBuffer initCmd = vk_.beginOneShotCommands(vk_.graphicsCommandPool());
-    VkClearColorValue blackClear{};
-    blackClear.float32[3] = 1.0f;
-    VkImageSubresourceRange clearRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    for (uint32_t i = 0; i < swapImageCount; ++i) {
-        VkImageMemoryBarrier2 b1{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-        b1.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
-        b1.dstStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
-        b1.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-        b1.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        b1.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        b1.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b1.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b1.image = swapchainImages_[i];
-        b1.subresourceRange = clearRange;
-        VkDependencyInfo d1{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-        d1.imageMemoryBarrierCount = 1;
-        d1.pImageMemoryBarriers = &b1;
-        vkCmdPipelineBarrier2(initCmd, &d1);
-
-        vkCmdClearColorImage(initCmd, swapchainImages_[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                             &blackClear, 1, &clearRange);
-
-        VkImageMemoryBarrier2 b2{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-        b2.srcStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
-        b2.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-        b2.dstStageMask = VK_PIPELINE_STAGE_2_NONE;
-        b2.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        b2.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-        b2.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b2.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b2.image = swapchainImages_[i];
-        b2.subresourceRange = clearRange;
-        VkDependencyInfo d2{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-        d2.imageMemoryBarrierCount = 1;
-        d2.pImageMemoryBarriers = &b2;
-        vkCmdPipelineBarrier2(initCmd, &d2);
-    }
-    vk_.endOneShotCommands(vk_.graphicsCommandPool(), vk_.graphicsPresentQueue(), initCmd);
 }
 
 void OverlayWindow::recreateSwapchain() {
+    waitForIdle();
     vkDeviceWaitIdle(vk_.device());
     destroySwapchain();
     createSurfaceAndSwapchain();
@@ -966,31 +1214,45 @@ void OverlayWindow::destroySwapchain() {
         if (sem) vkDestroySemaphore(vk_.device(), sem, nullptr);
     }
     renderFinished_.clear();
-    if (swapchain_) vkDestroySwapchainKHR(vk_.device(), swapchain_, nullptr);
-    swapchain_ = VK_NULL_HANDLE;
+    if (swapchain_) {
+        vkDestroySwapchainKHR(vk_.device(), swapchain_, nullptr);
+        swapchain_ = VK_NULL_HANDLE;
+    }
     swapchainImages_.clear();
+    imageInitialized_.clear();
 }
 
-void OverlayWindow::updateTargetRect(const TargetRect& rect) {
-    uint32_t values[] = {static_cast<uint32_t>(rect.x), static_cast<uint32_t>(rect.y), rect.width, rect.height};
-    xcb_configure_window(connection_, window_,
-                          XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y | XCB_CONFIG_WINDOW_WIDTH |
-                              XCB_CONFIG_WINDOW_HEIGHT,
-                          values);
-    xcb_flush(connection_);
-}
+// --- Frame presentation ---
 
-bool OverlayWindow::presentImage(VkImage image, VkImageLayout srcLayout, uint32_t width, uint32_t height) {
-    if (imageAvailable_.empty()) return false;
+bool OverlayWindow::presentImage(VkImage image, VkImageLayout srcLayout, uint32_t width, uint32_t height,
+                                 VkSemaphore waitTimelineSem, uint64_t waitTimelineVal) {
+    if (useWayland_) {
+        if (wlDisplay_) wl_display_dispatch_pending(wlDisplay_);
+        if (wlClosed_ || !wlSurface_ || surface_ == VK_NULL_HANDLE || swapchain_ == VK_NULL_HANDLE) {
+            show();
+        }
+    }
+    if (imageAvailable_.empty() || swapchain_ == VK_NULL_HANDLE) return false;
 
-    VK_CHECK(vkWaitForFences(vk_.device(), 1, &inFlightFence_, VK_TRUE, UINT64_MAX));
+    PresentSlot& slot = presentSlots_[presentSlotIdx_];
+    presentSlotIdx_ ^= 1u;
+
+    VK_CHECK(vkWaitForFences(vk_.device(), 1, &slot.fence, VK_TRUE, UINT64_MAX));
+
+    if (showFps_) {
+        const int cap = atomicCapFps_.load(std::memory_order_relaxed);
+        const int out = atomicOutFps_.load(std::memory_order_relaxed);
+        if (slot.renderedCapFps != cap || slot.renderedOutFps != out || slot.hudFormat != swapchainFormat_) {
+            renderHudBitmap(slot, cap, out);
+        }
+    }
 
     VkSemaphore acquireSem = imageAvailable_[syncIndex_];
     syncIndex_ = (syncIndex_ + 1) % static_cast<uint32_t>(imageAvailable_.size());
 
     uint32_t imageIndex = 0;
     VkResult acquireResult = vkAcquireNextImageKHR(vk_.device(), swapchain_, UINT64_MAX, acquireSem,
-                                                    VK_NULL_HANDLE, &imageIndex);
+                                                   VK_NULL_HANDLE, &imageIndex);
     if (acquireResult == VK_ERROR_OUT_OF_DATE_KHR) {
         recreateSwapchain();
         if (imageAvailable_.empty()) return false;
@@ -1010,8 +1272,8 @@ bool OverlayWindow::presentImage(VkImage image, VkImageLayout srcLayout, uint32_
     if (dstW > monW || dstH > monH) {
         double scale = std::min(static_cast<double>(monW) / std::max(1, dstW),
                                 static_cast<double>(monH) / std::max(1, dstH));
-        dstW = std::max(1, static_cast<int32_t>( std::lround(dstW * scale) ));
-        dstH = std::max(1, static_cast<int32_t>( std::lround(dstH * scale) ));
+        dstW = std::max(1, static_cast<int32_t>(std::lround(dstW * scale)));
+        dstH = std::max(1, static_cast<int32_t>(std::lround(dstH * scale)));
     }
 
     int32_t dstX0 = (monW - dstW) / 2;
@@ -1027,25 +1289,29 @@ bool OverlayWindow::presentImage(VkImage image, VkImageLayout srcLayout, uint32_
     if (imageIndex < imageBlitRect_.size()) {
         const auto& prev = imageBlitRect_[imageIndex];
         rectChanged = (prev.x != dstX0 || prev.y != dstY0 ||
-                       prev.width != static_cast<uint32_t>(dstW) || prev.height != static_cast<uint32_t>(dstH));
-        imageBlitRect_[imageIndex] = TargetRect{dstX0, dstY0, static_cast<uint32_t>(dstW), static_cast<uint32_t>(dstH)};
+                       prev.width != static_cast<uint32_t>(dstW) ||
+                       prev.height != static_cast<uint32_t>(dstH));
+        imageBlitRect_[imageIndex] =
+            TargetRect{dstX0, dstY0, static_cast<uint32_t>(dstW), static_cast<uint32_t>(dstH)};
     }
 
-    VK_CHECK(vkResetFences(vk_.device(), 1, &inFlightFence_));
-    VK_CHECK(vkResetCommandBuffer(blitCmd_, 0));
-
+    VK_CHECK(vkResetCommandBuffer(slot.cmd, 0));
     VkCommandBufferBeginInfo beginInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    VK_CHECK(vkBeginCommandBuffer(blitCmd_, &beginInfo));
+    VK_CHECK(vkBeginCommandBuffer(slot.cmd, &beginInfo));
+
+    VkImage blitSrcImage = image;
+    VkImageLayout blitSrcLayout = srcLayout;
 
     VkImage dstImage = swapchainImages_[imageIndex];
-    const bool needsBlackClear = rectChanged && (dstW < monW || dstH < monH);
+    const bool firstUse = (imageIndex < imageInitialized_.size() && imageInitialized_[imageIndex] == 0);
+    const bool needsBlackClear = (firstUse || rectChanged) && (dstW < monW || dstH < monH);
 
     VkImageMemoryBarrier2 toDst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
     toDst.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
     toDst.dstStageMask = needsBlackClear ? VK_PIPELINE_STAGE_2_CLEAR_BIT : VK_PIPELINE_STAGE_2_BLIT_BIT;
     toDst.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-    toDst.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    toDst.oldLayout = firstUse ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
     toDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     toDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     toDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -1054,13 +1320,13 @@ bool OverlayWindow::presentImage(VkImage image, VkImageLayout srcLayout, uint32_
     VkDependencyInfo dep1{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
     dep1.imageMemoryBarrierCount = 1;
     dep1.pImageMemoryBarriers = &toDst;
-    vkCmdPipelineBarrier2(blitCmd_, &dep1);
+    vkCmdPipelineBarrier2(slot.cmd, &dep1);
 
     if (needsBlackClear) {
         VkClearColorValue blackClear{};
         blackClear.float32[3] = 1.0f;
         VkImageSubresourceRange clearRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCmdClearColorImage(blitCmd_, dstImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &blackClear, 1, &clearRange);
+        vkCmdClearColorImage(slot.cmd, dstImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &blackClear, 1, &clearRange);
 
         VkImageMemoryBarrier2 afterClear{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
         afterClear.srcStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
@@ -1076,7 +1342,7 @@ bool OverlayWindow::presentImage(VkImage image, VkImageLayout srcLayout, uint32_
         VkDependencyInfo depClear{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
         depClear.imageMemoryBarrierCount = 1;
         depClear.pImageMemoryBarriers = &afterClear;
-        vkCmdPipelineBarrier2(blitCmd_, &depClear);
+        vkCmdPipelineBarrier2(slot.cmd, &depClear);
     }
 
     VkImageBlit blit{};
@@ -1090,10 +1356,10 @@ bool OverlayWindow::presentImage(VkImage image, VkImageLayout srcLayout, uint32_
     VkFilter filter = (dstW == static_cast<int32_t>(width) && dstH == static_cast<int32_t>(height))
                           ? VK_FILTER_NEAREST
                           : VK_FILTER_LINEAR;
-    vkCmdBlitImage(blitCmd_, image, srcLayout, dstImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    vkCmdBlitImage(slot.cmd, blitSrcImage, blitSrcLayout, dstImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                    1, &blit, filter);
 
-    if (showFps_ && !hudCopies_.empty() && hudBuffer_ != VK_NULL_HANDLE &&
+    if (showFps_ && !slot.hudCopies.empty() && slot.hudBuffer != VK_NULL_HANDLE &&
         swapchainExtent_.width >= kHudWidth + 24 && swapchainExtent_.height >= kHudHeight + 24) {
         VkImageMemoryBarrier2 hudBarrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
         hudBarrier.srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
@@ -1109,10 +1375,10 @@ bool OverlayWindow::presentImage(VkImage image, VkImageLayout srcLayout, uint32_
         VkDependencyInfo depHud{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
         depHud.imageMemoryBarrierCount = 1;
         depHud.pImageMemoryBarriers = &hudBarrier;
-        vkCmdPipelineBarrier2(blitCmd_, &depHud);
+        vkCmdPipelineBarrier2(slot.cmd, &depHud);
 
-        vkCmdCopyBufferToImage(blitCmd_, hudBuffer_, dstImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                               static_cast<uint32_t>(hudCopies_.size()), hudCopies_.data());
+        vkCmdCopyBufferToImage(slot.cmd, slot.hudBuffer, dstImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                               static_cast<uint32_t>(slot.hudCopies.size()), slot.hudCopies.data());
     }
 
     VkImageMemoryBarrier2 toPresent{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
@@ -1128,26 +1394,45 @@ bool OverlayWindow::presentImage(VkImage image, VkImageLayout srcLayout, uint32_
     VkDependencyInfo dep2{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
     dep2.imageMemoryBarrierCount = 1;
     dep2.pImageMemoryBarriers = &toPresent;
-    vkCmdPipelineBarrier2(blitCmd_, &dep2);
+    vkCmdPipelineBarrier2(slot.cmd, &dep2);
 
-    VK_CHECK(vkEndCommandBuffer(blitCmd_));
+    VK_CHECK(vkEndCommandBuffer(slot.cmd));
+    VK_CHECK(vkResetFences(vk_.device(), 1, &slot.fence));
 
-    VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSemaphore signalSem = renderFinished_[imageIndex];
+    VkSemaphore waitSems[2] = {acquireSem, waitTimelineSem};
+    VkPipelineStageFlags waitStages[2] = {
+        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT};
+    uint64_t waitValues[2] = {0ULL, waitTimelineVal};
+    uint64_t signalValues[1] = {0ULL};
+
+    VkTimelineSemaphoreSubmitInfo timelineInfo{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+    timelineInfo.waitSemaphoreValueCount = 2;
+    timelineInfo.pWaitSemaphoreValues = waitValues;
+    timelineInfo.signalSemaphoreValueCount = 1;
+    timelineInfo.pSignalSemaphoreValues = signalValues;
+
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    submit.waitSemaphoreCount = 1;
-    submit.pWaitSemaphores = &acquireSem;
-    submit.pWaitDstStageMask = &waitStage;
     submit.commandBufferCount = 1;
-    submit.pCommandBuffers = &blitCmd_;
+    submit.pCommandBuffers = &slot.cmd;
     submit.signalSemaphoreCount = 1;
     submit.pSignalSemaphores = &signalSem;
-    VK_CHECK(vkQueueSubmit(vk_.graphicsPresentQueue(), 1, &submit, inFlightFence_));
+    if (waitTimelineSem != VK_NULL_HANDLE && waitTimelineVal > 0) {
+        submit.pNext = &timelineInfo;
+        submit.waitSemaphoreCount = 2;
+        submit.pWaitSemaphores = waitSems;
+        submit.pWaitDstStageMask = waitStages;
+    } else {
+        submit.waitSemaphoreCount = 1;
+        submit.pWaitSemaphores = &acquireSem;
+        submit.pWaitDstStageMask = &waitStages[0];
+    }
 
-    // v15: no CPU wait here. vkQueuePresentKHR already waits on `signalSem` on the GPU timeline, and the
-    // next presentImage()/waitForIdle() waits on inFlightFence_ before blitCmd_ is reused. Blocking here
-    // (v14) serialised CPU and GPU for every single generated frame and was one of the reasons high
-    // multipliers could not keep up with the display.
+    VK_CHECK(vkQueueSubmit(vk_.graphicsPresentQueue(), 1, &submit, slot.fence));
+    if (imageIndex < imageInitialized_.size()) {
+        imageInitialized_[imageIndex] = 1;
+    }
 
     VkPresentInfoKHR presentInfo{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     presentInfo.waitSemaphoreCount = 1;
@@ -1156,24 +1441,44 @@ bool OverlayWindow::presentImage(VkImage image, VkImageLayout srcLayout, uint32_
     presentInfo.pSwapchains = &swapchain_;
     presentInfo.pImageIndices = &imageIndex;
     VkResult presentResult = vkQueuePresentKHR(vk_.graphicsPresentQueue(), &presentInfo);
-    xcb_flush(connection_);
+    if (useWayland_) {
+        if (wlDisplay_) wl_display_flush(wlDisplay_);
+    } else if (connection_) {
+        xcb_flush(connection_);
+    }
+
     if (presentResult == VK_ERROR_OUT_OF_DATE_KHR) {
-        VK_CHECK(vkWaitForFences(vk_.device(), 1, &inFlightFence_, VK_TRUE, UINT64_MAX));
         recreateSwapchain();
         return false;
     }
-    if (presentResult != VK_SUCCESS && presentResult != VK_SUBOPTIMAL_KHR)
+    if (presentResult != VK_SUCCESS && presentResult != VK_SUBOPTIMAL_KHR) {
         VK_CHECK(presentResult);
-    if (!mapped_) {
-        show();
     }
+    mapped_ = true;
     return true;
 }
 
-void OverlayWindow::waitForIdle() {
-    if (inFlightFence_ != VK_NULL_HANDLE) {
-        VK_CHECK(vkWaitForFences(vk_.device(), 1, &inFlightFence_, VK_TRUE, UINT64_MAX));
+void OverlayWindow::waitNextSlotIdle() {
+    PresentSlot& next = presentSlots_[presentSlotIdx_];
+    if (next.fence != VK_NULL_HANDLE) {
+        VK_CHECK(vkWaitForFences(vk_.device(), 1, &next.fence, VK_TRUE, UINT64_MAX));
     }
 }
+
+void OverlayWindow::waitForIdle() {
+    VkFence fences[2]{};
+    uint32_t count = 0;
+    for (const auto& slot : presentSlots_) {
+        if (slot.fence != VK_NULL_HANDLE) fences[count++] = slot.fence;
+    }
+    if (count > 0) {
+        VK_CHECK(vkWaitForFences(vk_.device(), count, fences, VK_TRUE, UINT64_MAX));
+    }
+}
+
+void onWlOutputName(void*, wl_output*, const char*) {}
+void onWlOutputDescription(void*, wl_output*, const char*) {}
+void onXdgOutputName(void*, zxdg_output_v1*, const char*) {}
+void onXdgOutputDescription(void*, zxdg_output_v1*, const char*) {}
 
 }  // namespace lfg::present

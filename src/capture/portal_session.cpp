@@ -1,4 +1,5 @@
 #include "lfg/capture/portal_session.hpp"
+#include "lfg/present/window_tracker.hpp"
 
 #include <gio/gio.h>
 #include <unistd.h>
@@ -153,191 +154,6 @@ std::vector<uint8_t> buildKdeWindowRestorePayload(const std::string& appId, cons
     return buf;
 }
 
-struct ActiveWindowInfo {
-    bool received = false;
-    std::string appId;
-    std::string resourceClass;
-    std::string title;
-    int32_t x = 0;
-    int32_t y = 0;
-    int32_t width = 0;
-    int32_t height = 0;
-};
-
-const char* kActiveWinIntrospectionXml =
-    "<node>"
-    "  <interface name='org.lfg.ActiveWindow'>"
-    "    <method name='Report'>"
-    "      <arg type='s' name='appId' direction='in'/>"
-    "      <arg type='s' name='resClass' direction='in'/>"
-    "      <arg type='s' name='title' direction='in'/>"
-    "      <arg type='i' name='x' direction='in'/>"
-    "      <arg type='i' name='y' direction='in'/>"
-    "      <arg type='i' name='w' direction='in'/>"
-    "      <arg type='i' name='h' direction='in'/>"
-    "    </method>"
-    "  </interface>"
-    "</node>";
-
-void onActiveWinMethodCall(GDBusConnection*, const gchar*, const gchar*, const gchar*,
-                           const gchar* methodName, GVariant* parameters,
-                           GDBusMethodInvocation* invocation, gpointer userData) {
-    auto* info = static_cast<ActiveWindowInfo*>(userData);
-    if (std::strcmp(methodName, "Report") == 0) {
-        const gchar* appId = nullptr;
-        const gchar* resClass = nullptr;
-        const gchar* title = nullptr;
-        gint32 x = 0, y = 0, w = 0, h = 0;
-        g_variant_get(parameters, "(&s&s&siiii)", &appId, &resClass, &title, &x, &y, &w, &h);
-        info->appId = appId ? appId : "";
-        info->resourceClass = resClass ? resClass : "";
-        info->title = title ? title : "";
-        info->x = x;
-        info->y = y;
-        info->width = w;
-        info->height = h;
-        info->received = true;
-    }
-    g_dbus_method_invocation_return_value(invocation, nullptr);
-}
-
-const GDBusInterfaceVTable kActiveWinVTable = {
-    onActiveWinMethodCall,
-    nullptr,
-    nullptr,
-    {nullptr}
-};
-
-// Queries KWin for the currently active / top normal window (excluding LFG's own windows).
-bool queryActiveKWinWindow(GDBusConnection* bus, ActiveWindowInfo& outInfo) {
-    if (!bus) return false;
-    const gchar* uniqueName = g_dbus_connection_get_unique_name(bus);
-    if (!uniqueName || uniqueName[0] == '\0') return false;
-
-    GError* err = nullptr;
-    GDBusNodeInfo* nodeInfo = g_dbus_node_info_new_for_xml(kActiveWinIntrospectionXml, &err);
-    if (!nodeInfo) {
-        if (err) g_error_free(err);
-        return false;
-    }
-
-    guint regId = g_dbus_connection_register_object(
-        bus, "/org/lfg/ActiveWindow", nodeInfo->interfaces[0],
-        &kActiveWinVTable, &outInfo, nullptr, &err);
-    if (regId == 0) {
-        if (err) g_error_free(err);
-        g_dbus_node_info_unref(nodeInfo);
-        return false;
-    }
-
-    std::string jsPath = "/tmp/lfg_active_win_" + std::to_string(::getpid()) + ".js";
-    std::string pluginName = "lfg_active_win_" + std::to_string(::getpid());
-    {
-        std::ofstream js(jsPath, std::ios::trunc);
-        if (!js.is_open()) {
-            g_dbus_connection_unregister_object(bus, regId);
-            g_dbus_node_info_unref(nodeInfo);
-            return false;
-        }
-        js << "(function() {\n"
-           << "    function isCandidate(w) {\n"
-           << "        if (!w) return false;\n"
-           << "        if (w.deleted || w.minimized || w.specialWindow || w.desktopWindow || w.dock || w.toolbar || w.menu || w.popupWindow || w.tooltip || w.notification || w.onScreenDisplay) return false;\n"
-           << "        var cap = String(w.caption || '');\n"
-           << "        var cls = String(w.resourceClass || '');\n"
-           << "        var df  = String(w.desktopFileName || '');\n"
-           << "        if (cap.length === 0 && cls.length === 0 && df.length === 0) return false;\n"
-           << "        if (cap === 'LWFG' || cap.indexOf('LWFG') !== -1 || cap.indexOf('LFG Frame Generation') !== -1 || cap.indexOf('LFG Overlay') !== -1) return false;\n"
-           << "        if (cls === 'lfg' || cls === 'LFG' || cls === 'lfg-linux' || df === 'lfg' || df === 'lfg-linux') return false;\n"
-           << "        return true;\n"
-           << "    }\n"
-           << "    var target = workspace.activeWindow;\n"
-           << "    if (!isCandidate(target)) {\n"
-           << "        target = null;\n"
-           << "        var order = workspace.stackingOrder;\n"
-           << "        if (order && order.length) {\n"
-           << "            for (var i = order.length - 1; i >= 0; --i) {\n"
-           << "                if (isCandidate(order[i])) {\n"
-           << "                    target = order[i];\n"
-           << "                    break;\n"
-           << "                }\n"
-           << "            }\n"
-           << "        }\n"
-           << "    }\n"
-           << "    if (target) {\n"
-           << "        var df = String(target.desktopFileName || '');\n"
-           << "        var rc = String(target.resourceClass || '');\n"
-           << "        var appId = (df.length > 0) ? df : rc;\n"
-           << "        var title = String(target.caption || '');\n"
-           << "        var g = target.clientGeometry || target.frameGeometry;\n"
-           << "        var x = g ? Math.round(g.x) : 0;\n"
-           << "        var y = g ? Math.round(g.y) : 0;\n"
-           << "        var w = g ? Math.round(g.width) : 0;\n"
-           << "        var h = g ? Math.round(g.height) : 0;\n"
-           << "        callDBus('" << uniqueName << "', '/org/lfg/ActiveWindow', 'org.lfg.ActiveWindow', 'Report', appId, rc, title, x, y, w, h);\n"
-           << "    } else {\n"
-           << "        callDBus('" << uniqueName << "', '/org/lfg/ActiveWindow', 'org.lfg.ActiveWindow', 'Report', '', '', '', 0, 0, 0, 0);\n"
-           << "    }\n"
-           << "})();\n";
-    }
-
-    // Unload any stale script with the same plugin name first
-    GVariant* unloadReply = g_dbus_connection_call_sync(
-        bus, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", "unloadScript",
-        g_variant_new("(s)", pluginName.c_str()), nullptr, G_DBUS_CALL_FLAGS_NONE, 500, nullptr, nullptr);
-    if (unloadReply) g_variant_unref(unloadReply);
-
-    GVariant* loadReply = g_dbus_connection_call_sync(
-        bus, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", "loadScript",
-        g_variant_new("(ss)", jsPath.c_str(), pluginName.c_str()),
-        G_VARIANT_TYPE("(i)"), G_DBUS_CALL_FLAGS_NONE, 1000, nullptr, &err);
-
-    if (!loadReply) {
-        if (err) g_error_free(err);
-        std::remove(jsPath.c_str());
-        g_dbus_connection_unregister_object(bus, regId);
-        g_dbus_node_info_unref(nodeInfo);
-        return false;
-    }
-
-    gint32 scriptId = -1;
-    g_variant_get(loadReply, "(i)", &scriptId);
-    g_variant_unref(loadReply);
-
-    std::string paths[2] = {
-        "/Scripting/Script" + std::to_string(scriptId),
-        "/" + std::to_string(scriptId)
-    };
-    for (const auto& sp : paths) {
-        GVariant* r = g_dbus_connection_call_sync(
-            bus, "org.kde.KWin", sp.c_str(), "org.kde.kwin.Script", "run",
-            nullptr, nullptr, G_DBUS_CALL_FLAGS_NONE, 500, nullptr, nullptr);
-        if (r) {
-            g_variant_unref(r);
-            break;
-        }
-    }
-
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(180);
-    while (!outInfo.received && std::chrono::steady_clock::now() < deadline) {
-        while (g_main_context_iteration(nullptr, FALSE)) {}
-        if (!outInfo.received) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        }
-    }
-
-    GVariant* unloadAfter = g_dbus_connection_call_sync(
-        bus, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", "unloadScript",
-        g_variant_new("(s)", pluginName.c_str()), nullptr, G_DBUS_CALL_FLAGS_NONE, 500, nullptr, nullptr);
-    if (unloadAfter) g_variant_unref(unloadAfter);
-
-    std::remove(jsPath.c_str());
-    g_dbus_connection_unregister_object(bus, regId);
-    g_dbus_node_info_unref(nodeInfo);
-
-    return outInfo.received && (!outInfo.appId.empty() || !outInfo.title.empty());
-}
-
 }  // namespace
 
 PortalSession::PortalSession() {
@@ -361,10 +177,11 @@ PortalSession::~PortalSession() {
 bool PortalSession::tryAutoSelectActiveKdeWindow(CaptureTarget& outTarget) {
     if (!dbusConn_) return false;
 
-    ActiveWindowInfo win{};
-    if (!queryActiveKWinWindow(dbusConn_, win)) {
+    auto activeOpt = present::queryActiveDesktopWindow(dbusConn_);
+    if (!activeOpt.has_value()) {
         return false;
     }
+    const present::ActiveWindowDesc& win = *activeOpt;
 
     static uint32_t sSeq = 1;
     uint32_t seq = sSeq++;

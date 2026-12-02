@@ -41,7 +41,10 @@ jobs:
             libxcb1-dev \
             libxcb-shape0-dev \
             libxcb-randr0-dev \
-            libdrm-dev
+            libdrm-dev \
+            libwayland-dev \
+            libwayland-bin \
+            wayland-protocols
 
       - name: Validate desktop entry and installer script
         run: |
@@ -60,7 +63,7 @@ jobs:
           if [ "${GITHUB_EVENT_NAME}" = "release" ] && [ -n "${GITHUB_REF_NAME}" ]; then
             RAW_VERSION="${GITHUB_REF_NAME#v}"
           else
-            RAW_VERSION="0.1.6"
+            RAW_VERSION="$(sed -n 's/^project(lfg-linux VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)"
           fi
           RPM_VERSION="$(printf '%s' "$RAW_VERSION" | tr '-' '~')"
 
@@ -240,7 +243,6 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: "1"
         run: |
           ./appimagetool-x86_64.AppImage --no-appstream AppDir dist/LWFG-x86_64.AppImage
-          (cd dist && sha256sum LWFG-x86_64.AppImage LWFG-*.deb LWFG-*.rpm > SHA256SUMS.txt)
 
           ./dist/LWFG-x86_64.AppImage --appimage-extract-and-run --help
 

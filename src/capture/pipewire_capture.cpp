@@ -24,12 +24,6 @@ namespace lfg::capture {
 
 namespace {
 
-constexpr spa_video_format kSpaFormatCandidates[] = {
-    SPA_VIDEO_FORMAT_BGRA,
-    SPA_VIDEO_FORMAT_BGRx,
-    SPA_VIDEO_FORMAT_RGBA,
-    SPA_VIDEO_FORMAT_RGBx,
-};
 constexpr uint64_t kDrmModLinear = 0;
 
 VkFormat spaFormatToVk(spa_video_format f) {
@@ -42,6 +36,16 @@ VkFormat spaFormatToVk(spa_video_format f) {
             return VK_FORMAT_R8G8B8A8_UNORM;
         default:
             return VK_FORMAT_UNDEFINED;
+    }
+}
+
+const char* spaFormatName(spa_video_format f) {
+    switch (f) {
+        case SPA_VIDEO_FORMAT_BGRA:       return "BGRA";
+        case SPA_VIDEO_FORMAT_BGRx:       return "BGRx";
+        case SPA_VIDEO_FORMAT_RGBA:       return "RGBA";
+        case SPA_VIDEO_FORMAT_RGBx:       return "RGBx";
+        default:                          return "UNKNOWN";
     }
 }
 
@@ -72,6 +76,19 @@ PipeWireCapture::~PipeWireCapture() {
     pw_deinit();
 }
 
+const PipeWireCapture::FormatCandidate* PipeWireCapture::findCandidate(spa_video_format fmt) const {
+    for (const auto& c : candidates_) {
+        if (c.spaFormat == fmt) return &c;
+    }
+    return nullptr;
+}
+
+void PipeWireCapture::clearCandidateModifiers() {
+    for (auto& c : candidates_) {
+        c.modifiers.clear();
+    }
+}
+
 void PipeWireCapture::buildEnumFormatParams(spa_pod_builder& b, std::vector<const spa_pod*>& outParams) const {
     auto addSizeAndRate = [&]() {
         spa_rectangle defSize = SPA_RECTANGLE(width_, height_);
@@ -86,20 +103,20 @@ void PipeWireCapture::buildEnumFormatParams(spa_pod_builder& b, std::vector<cons
             0);
     };
 
-    for (spa_video_format candidate : kSpaFormatCandidates) {
-        if (!modifiers_.empty()) {
+    for (const auto& cand : candidates_) {
+        if (!cand.modifiers.empty()) {
             spa_pod_frame objFrame, choiceFrame;
             spa_pod_builder_push_object(&b, &objFrame, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
             spa_pod_builder_add(&b,
                 SPA_FORMAT_mediaType,    SPA_POD_Id(SPA_MEDIA_TYPE_video),
                 SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-                SPA_FORMAT_VIDEO_format, SPA_POD_Id(candidate),
+                SPA_FORMAT_VIDEO_format, SPA_POD_Id(cand.spaFormat),
                 0);
             spa_pod_builder_prop(&b, SPA_FORMAT_VIDEO_modifier,
                                  SPA_POD_PROP_FLAG_MANDATORY | SPA_POD_PROP_FLAG_DONT_FIXATE);
             spa_pod_builder_push_choice(&b, &choiceFrame, SPA_CHOICE_Enum, 0);
-            spa_pod_builder_long(&b, static_cast<int64_t>(modifiers_[0]));
-            for (uint64_t m : modifiers_) spa_pod_builder_long(&b, static_cast<int64_t>(m));
+            spa_pod_builder_long(&b, static_cast<int64_t>(cand.modifiers[0]));
+            for (uint64_t m : cand.modifiers) spa_pod_builder_long(&b, static_cast<int64_t>(m));
             spa_pod_builder_pop(&b, &choiceFrame);
             addSizeAndRate();
             if (auto* pod = static_cast<const spa_pod*>(spa_pod_builder_pop(&b, &objFrame))) {
@@ -112,7 +129,7 @@ void PipeWireCapture::buildEnumFormatParams(spa_pod_builder& b, std::vector<cons
             spa_pod_builder_add(&b,
                 SPA_FORMAT_mediaType,    SPA_POD_Id(SPA_MEDIA_TYPE_video),
                 SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-                SPA_FORMAT_VIDEO_format, SPA_POD_Id(candidate),
+                SPA_FORMAT_VIDEO_format, SPA_POD_Id(cand.spaFormat),
                 0);
             addSizeAndRate();
             if (auto* pod = static_cast<const spa_pod*>(spa_pod_builder_pop(&b, &objFrame))) {
@@ -122,7 +139,8 @@ void PipeWireCapture::buildEnumFormatParams(spa_pod_builder& b, std::vector<cons
     }
 }
 
-void PipeWireCapture::start(const CaptureTarget& target, bool linearModifierOnly, bool forceShmOnly) {
+void PipeWireCapture::start(const CaptureTarget& target, bool linearModifierOnly,
+                            bool forceShmOnly) {
     linearModifierOnly_ = linearModifierOnly || forceShmOnly;
     forceShmOnly_ = forceShmOnly;
     hasLastProducerFrame_ = false;
@@ -137,18 +155,35 @@ void PipeWireCapture::start(const CaptureTarget& target, bool linearModifierOnly
     width_ = static_cast<uint32_t>(target.width > 0 ? target.width : 1920);
     height_ = static_cast<uint32_t>(target.height > 0 ? target.height : 1080);
 
-    if (forceShmOnly_) {
-        modifiers_.clear();
-    } else {
-        modifiers_ = importer_.queryImportableModifiers(VK_FORMAT_B8G8R8A8_UNORM);
-        if (linearModifierOnly_) {
-            bool hasLinear = std::find(modifiers_.begin(), modifiers_.end(), kDrmModLinear) != modifiers_.end();
-            if (hasLinear) {
-                modifiers_ = {kDrmModLinear};
-            } else {
-                modifiers_.clear();
+    candidates_.clear();
+    const spa_video_format order[] = {
+        SPA_VIDEO_FORMAT_BGRA,
+        SPA_VIDEO_FORMAT_BGRx,
+        SPA_VIDEO_FORMAT_RGBA,
+        SPA_VIDEO_FORMAT_RGBx,
+    };
+
+    size_t totalModifiers = 0;
+    for (spa_video_format spaFmt : order) {
+        VkFormat vkFmt = spaFormatToVk(spaFmt);
+        if (vkFmt == VK_FORMAT_UNDEFINED) continue;
+        FormatCandidate cand;
+        cand.spaFormat = spaFmt;
+        cand.vkFormat = vkFmt;
+        if (!forceShmOnly_) {
+            cand.modifiers = importer_.queryImportableModifiers(vkFmt);
+            if (linearModifierOnly_) {
+                bool hasLinear = std::find(cand.modifiers.begin(), cand.modifiers.end(), kDrmModLinear) !=
+                                 cand.modifiers.end();
+                if (hasLinear) {
+                    cand.modifiers = {kDrmModLinear};
+                } else {
+                    cand.modifiers.clear();
+                }
             }
         }
+        totalModifiers += cand.modifiers.size();
+        candidates_.push_back(std::move(cand));
     }
 
     loop_ = pw_thread_loop_new("lfg-capture", nullptr);
@@ -179,13 +214,13 @@ void PipeWireCapture::start(const CaptureTarget& target, bool linearModifierOnly
 
     pw_stream_add_listener(stream_, &streamListener_, &kStreamEvents, this);
 
-    std::vector<uint8_t> buffer(65536);
+    std::vector<uint8_t> buffer(131072);
     spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer.data(), static_cast<uint32_t>(buffer.size()));
     std::vector<const spa_pod*> formatParams;
     buildEnumFormatParams(b, formatParams);
 
     std::fprintf(stderr, "[pipewire] connecting to portal node %u: %zu format alternative(s), %zu modifier(s)\n",
-                 target.nodeId, formatParams.size(), modifiers_.size());
+                 target.nodeId, formatParams.size(), totalModifiers);
 
     int connectResult = pw_stream_connect(
         stream_, PW_DIRECTION_INPUT, target.nodeId,
@@ -269,11 +304,14 @@ void PipeWireCapture::onRemoveBuffer(void* data, struct pw_buffer* buffer) {
 
 void PipeWireCapture::handleRemoveBuffer(struct pw_buffer* buffer) {
     generation_.fetch_add(1);
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (pendingValid_ && pending_.pwBuffer == buffer) {
-        pendingValid_ = false;
-        pendingReady_.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (pendingValid_ && pending_.pwBuffer == buffer) {
+            pendingValid_ = false;
+            pendingReady_.store(false, std::memory_order_release);
+        }
     }
+    importer_.notifyBufferRemoved(buffer);
 }
 
 void PipeWireCapture::handleParamChanged(uint32_t id, const struct spa_pod* param) {
@@ -289,7 +327,7 @@ void PipeWireCapture::handleParamChanged(uint32_t id, const struct spa_pod* para
     spa_video_info_raw info{};
     if (spa_format_video_raw_parse(param, &info) < 0) return;
 
-    std::vector<uint8_t> buffer(65536);
+    std::vector<uint8_t> buffer(131072);
     spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer.data(), static_cast<uint32_t>(buffer.size()));
     std::vector<const spa_pod*> params;
 
@@ -301,15 +339,19 @@ void PipeWireCapture::handleParamChanged(uint32_t id, const struct spa_pod* para
         const spa_pod* valuesPod = spa_pod_get_values(&modProp->value, &nValues, &choiceType);
         uint64_t chosenMod = info.modifier;
         bool foundMatch = false;
+        const FormatCandidate* matchedCand = findCandidate(info.format);
         if (valuesPod && SPA_POD_TYPE(valuesPod) == SPA_TYPE_Long && nValues > 0) {
             const auto* modList = static_cast<const int64_t*>(SPA_POD_BODY(valuesPod));
             chosenMod = static_cast<uint64_t>(modList[0]);
-            for (uint32_t i = 0; i < nValues; ++i) {
-                uint64_t candidateMod = static_cast<uint64_t>(modList[i]);
-                if (std::find(modifiers_.begin(), modifiers_.end(), candidateMod) != modifiers_.end()) {
-                    chosenMod = candidateMod;
-                    foundMatch = true;
-                    break;
+            if (matchedCand) {
+                for (uint32_t i = 0; i < nValues; ++i) {
+                    uint64_t candidateMod = static_cast<uint64_t>(modList[i]);
+                    if (std::find(matchedCand->modifiers.begin(), matchedCand->modifiers.end(), candidateMod) !=
+                        matchedCand->modifiers.end()) {
+                        chosenMod = candidateMod;
+                        foundMatch = true;
+                        break;
+                    }
                 }
             }
         }
@@ -344,7 +386,7 @@ void PipeWireCapture::handleParamChanged(uint32_t id, const struct spa_pod* para
         } else {
             // In cross-GPU mode (e.g. NVIDIA dGPU with iGPU compositor), if the compositor didn't offer
             // linear DRM modifier 0, fall back to modifier-less format so KWin supplies linear/SHM buffers.
-            modifiers_.clear();
+            clearCandidateModifiers();
             buildEnumFormatParams(b, params);
         }
 
@@ -360,7 +402,7 @@ void PipeWireCapture::handleParamChanged(uint32_t id, const struct spa_pod* para
     if ((linearModifierOnly_ || forceShmOnly_) && hasExplicitModifier_ &&
         (forceShmOnly_ || negotiatedModifier_ != kDrmModLinear) && fixationAttempts_ < 8) {
         ++fixationAttempts_;
-        modifiers_.clear();
+        clearCandidateModifiers();
         buildEnumFormatParams(b, params);
         pw_stream_update_params(stream_, params.data(), static_cast<uint32_t>(params.size()));
         return;
@@ -375,8 +417,8 @@ void PipeWireCapture::handleParamChanged(uint32_t id, const struct spa_pod* para
     if (hasExplicitModifier_)
         std::snprintf(modifierText, sizeof(modifierText), "0x%llx",
                       static_cast<unsigned long long>(negotiatedModifier_));
-    std::fprintf(stderr, "[pipewire] negotiated format=%d size=%ux%u modifier=%s\n",
-                 static_cast<int>(info.format), width_, height_, modifierText);
+    std::fprintf(stderr, "[pipewire] negotiated format=%s (%d) size=%ux%u modifier=%s\n",
+                 spaFormatName(info.format), static_cast<int>(info.format), width_, height_, modifierText);
 
     if (vkFormat_ == VK_FORMAT_UNDEFINED) {
         std::fprintf(stderr, "[pipewire] unsupported pixel format %d\n", static_cast<int>(info.format));
